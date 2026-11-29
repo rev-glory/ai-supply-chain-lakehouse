@@ -28,17 +28,8 @@ HUB_ROOT = "https://huggingface.co"
 
 FIRST_PAGE_PARAMS = {"sort": "lastModified", "direction": -1, "limit": 20}
 
-RUN_STARTED_AT = datetime.now(UTC)
-PARTITION_DATE = RUN_STARTED_AT.strftime("%Y-%m-%d")
-RUN_ID = RUN_STARTED_AT.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
-
 REPO_FILENAMES = ["README.md" , "config.json"]
-BRONZE_MODELS_PATH = (
-    f"data/bronze/hf_models/ingestion_date={PARTITION_DATE}/run_id={RUN_ID}/part-0001.jsonl.gz"
-)
-BRONZE_REPO_FILES_PATH = (
-    f"data/bronze/hf_repo_files/ingestion_date={PARTITION_DATE}/run_id={RUN_ID}/part-0001.jsonl.gz"
-)
+BRONZE_ROOT = "data/bronze"
 
 # Write models and files 
 def write_jsonl_gz(path, rows):
@@ -96,26 +87,33 @@ def fetch_file(session, repo_id, filename):
             
     result["status"] = "retry_exhausted"
     return result
-    
 
-if __name__ == "__main__":
-    # initialize the database tables
-    connect()
+# Running the fetch and storage
+def run_once(session, watermark_path_db=None):
+
+    run_started_at = datetime.now(UTC)
+    partition_date = run_started_at.strftime("%Y-%m-%d")
+    run_id = run_started_at.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
+
+    bronze_models_path = os.path.join(
+        BRONZE_ROOT, "hf_models", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+    )
+    bronze_repo_files_path = os.path.join(
+        BRONZE_ROOT, "hf_repo_files", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+    )
 
     # Loading last run watermark
     previous_watermark = get_watermark("hf_models")
 
     # Set the state in Database
-    start_run(RUN_ID, "hf_models")
+    start_run(run_id, "hf_models")
     
     rows_in = 0
     rows_out = 0
+    model_rows = []
+    repo_file_rows = []
 
     try:
-
-        # Creating a session for fetching data
-        session = requests.Session()
-
         # Fetching new models
         new_models = []
         new_watermark = None
@@ -170,12 +168,11 @@ if __name__ == "__main__":
         print("Summary: ", dict(Counter(result["status"] for result in fetch_results)))
 
         # Creating model records for bronze storage
-        model_rows = []
         for model in new_models:
             payload = json.dumps(model)
             model_rows.append({
-                '_run_id' : RUN_ID,
-                '_ingested_at_utc' : RUN_STARTED_AT.isoformat(),
+                '_run_id' : run_id,
+                '_ingested_at_utc' : run_started_at.isoformat(),
                 '_source_url' : f"{BASE_URL}/{model['id']}",
                 '_source' : 'hf_api',
                 '_payload' : payload,
@@ -183,12 +180,11 @@ if __name__ == "__main__":
             })
 
         # Creating file records for bronze storage
-        repo_file_rows = []
         for fetch_result in fetch_results : 
             content = fetch_result['content']
             repo_file_rows.append({
-                    '_run_id' : RUN_ID,
-                    '_ingested_at_utc' : RUN_STARTED_AT.isoformat(),
+                    '_run_id' : run_id,
+                    '_ingested_at_utc' : run_started_at.isoformat(),
                     '_source_url' : f'{HUB_ROOT}/{fetch_result["repo_id"]}/resolve/main/{fetch_result["filename"]}',
                     '_source' : 'hf_raw',
                     'repo_id' : fetch_result['repo_id'],
@@ -205,17 +201,24 @@ if __name__ == "__main__":
 
         # Writing files to Bronze
         if model_rows:
-            write_jsonl_gz(BRONZE_MODELS_PATH, model_rows)
+            write_jsonl_gz(bronze_models_path, model_rows)
         if repo_file_rows:
-            write_jsonl_gz(BRONZE_REPO_FILES_PATH, repo_file_rows)
+            write_jsonl_gz(bronze_repo_files_path, repo_file_rows)
 
         # Saving the latest watermark and exit
         if new_watermark is not None:
             set_watermark("hf_models",new_watermark)
 
         # Marking run as success at completion
-        finish_run(RUN_ID, "success", rows_in, rows_out)
+        finish_run(run_id, "success", rows_in, rows_out)
 
     except Exception:
-        finish_run(RUN_ID, "failed", rows_in, rows_out)
+        finish_run(run_id, "failed", rows_in, rows_out)
         raise
+
+    return {"models" : len(model_rows), "files" : len(repo_file_rows)}
+
+
+if __name__ == '__main__':
+    connect()
+    run_once(requests.Session())
