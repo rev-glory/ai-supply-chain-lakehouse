@@ -1,7 +1,6 @@
 import random
 import time
 from dataclasses import dataclass
-from datetime import datetime
 
 import requests
 
@@ -37,9 +36,6 @@ def next_link(response):
     nxt = response.links.get("next")
     return nxt["url"] if nxt else None
 
-# Helper function for time
-def parse_ts(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 def fetch_catalog_pages(session, entity, params, max_pages=None):
     url = entity.api_url

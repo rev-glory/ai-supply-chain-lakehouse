@@ -19,7 +19,6 @@ from ingestion.hf_client import (
     Entity,
     fetch_catalog_pages,
     fetch_file,
-    parse_ts,
 )
 from ingestion.state_store import (
     connect,
@@ -28,6 +27,7 @@ from ingestion.state_store import (
     set_watermark,
     start_run,
 )
+from ingestion.timeutil import parse_ts
 
 log = logging.getLogger(__name__)
 
