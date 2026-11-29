@@ -5,6 +5,7 @@ from datetime import datetime
 
 import requests
 
+MAX_RETRIES = 5
 HUB_ROOT = "https://huggingface.co"
 
 @dataclass(frozen=True)
