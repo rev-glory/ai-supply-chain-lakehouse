@@ -2,7 +2,8 @@ import os
 import sqlite3
 from datetime import UTC, datetime
 
-DATABASE_PATH = 'data/state/state.db'
+from config.settings import STATE_DB_PATH as DATABASE_PATH
+
 
 # Helper Method
 def _now():

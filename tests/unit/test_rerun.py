@@ -1,10 +1,10 @@
 import gzip
 import json
-from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from ingestion import state_store, ingest_catalog
+from ingestion import hf_client, ingest_catalog, state_store
+
 
 class FakeResponse:
     def __init__(self, status_code=200, body=None, headers=None, content=b""):
@@ -47,8 +47,8 @@ def read_bronze(bronze_root, layer):
 def test_rerun_does_not_duplicate_identical_payloads(env):
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
 
-    ingest_catalog.run_once(fake_session(models))
-    ingest_catalog.run_once(fake_session(models))
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)    
 
     rows = read_bronze(env / "bronze", "hf_models")
     hashes = [r["_payload_sha256"] for r in rows]
@@ -60,10 +60,10 @@ def test_rerun_does_not_duplicate_identical_payloads(env):
 def test_watermark_does_not_move_backward_on_rerun(env):
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
 
-    ingest_catalog.run_once(fake_session(models))
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
     first = state_store.get_watermark("hf_models")
 
-    ingest_catalog.run_once(fake_session(models))
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
     second = state_store.get_watermark("hf_models")
 
     assert second >= first
@@ -71,7 +71,7 @@ def test_watermark_does_not_move_backward_on_rerun(env):
 
 def test_failed_run_leaves_watermark_unchanged(env):
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
-    ingest_catalog.run_once(fake_session(models))
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
     before = state_store.get_watermark("hf_models")
 
     class BrokenSession:
@@ -79,6 +79,6 @@ def test_failed_run_leaves_watermark_unchanged(env):
             return FakeResponse(500)
 
     with pytest.raises(RuntimeError):
-        ingest_catalog.run_once(BrokenSession())
+        ingest_catalog.run_entity(BrokenSession(), hf_client.MODELS)
 
     assert state_store.get_watermark("hf_models") == before

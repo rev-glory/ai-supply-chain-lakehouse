@@ -1,8 +1,9 @@
+import argparse
 import gzip
 import hashlib
 import json
+import logging
 import os
-import random
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,17 @@ from uuid import uuid4
 
 import requests
 
+from config.logging_setup import configure
+from config.settings import BRONZE_ROOT, OVERLAP_MINUTES
+from ingestion.hf_client import (
+    DATASETS,
+    HUB_ROOT,
+    MODELS,
+    Entity,
+    fetch_catalog_pages,
+    fetch_file,
+    parse_ts,
+)
 from ingestion.state_store import (
     connect,
     finish_run,
@@ -18,18 +30,13 @@ from ingestion.state_store import (
     start_run,
 )
 
-MAX_REPOS = 10
-OVERLAP_MINUTES = 15
-MAX_RETRIES = 5
-MAX_PAGES = 3
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://huggingface.co/api/models"
-HUB_ROOT = "https://huggingface.co"
 
 FIRST_PAGE_PARAMS = {"sort": "lastModified", "direction": -1, "limit": 20}
 
 REPO_FILENAMES = ["README.md" , "config.json"]
-BRONZE_ROOT = "data/bronze"
 
 # Write models and files 
 def write_jsonl_gz(path, rows):
@@ -38,165 +45,102 @@ def write_jsonl_gz(path, rows):
         for row in rows : 
             file.write(json.dumps(row) + "\n")
 
-# Check whether next page exist
-def next_link(response):
-    nxt = response.links.get("next")
-    return nxt["url"] if nxt else None
+def collect_new_records(session, entity, prev_watermark, max_pages=None):
+    """Return (new_records, new_watermark). Keeps records at or after the cutoff."""
+    overlap_cutoff = prev_watermark - timedelta(minutes=OVERLAP_MINUTES) if prev_watermark else None
+    new_records , new_watermark = [], None
 
-# Helper function for time
-def parse_ts(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    for page in fetch_catalog_pages(session, entity, FIRST_PAGE_PARAMS, max_pages):
+        reached_cutoff = False
+        for record in page:
+            ts = parse_ts(record['lastModified'])
+            if overlap_cutoff and ts < overlap_cutoff:
+                reached_cutoff = True
+                continue
+            new_records.append(record)
+            if new_watermark is None or ts > new_watermark:
+                new_watermark = ts
+        if reached_cutoff:
+            break
 
-# Fetches the README.md and config.json content for model
-def fetch_file(session, repo_id, filename):
-    file_url = f'{HUB_ROOT}/{repo_id}/resolve/main/{filename}'
-    result = {"repo_id": repo_id, "filename": filename,
-              "status": None, "http_code": None, "content": None}
+    return new_records, new_watermark
 
-    for attempt in range(1, MAX_RETRIES+1):
-        retry_after = None
-        try : 
-            response = session.get(file_url, timeout=30)
-        except requests.RequestException:
-            response = None
 
-        if response is not None:
-            http_status = response.status_code
-            result["http_code"] = http_status 
-    
-            if http_status == 200:
-                result['status'] = 'ok'
-                result["content"] = response.content
-                return result
-            if http_status in (401 , 403):
-                result['status'] = 'gated'
-                return result
-            if http_status == 404:
-                result['status'] = 'not_found'
-                return result
-            if http_status !=429 and http_status < 500:
-                result['status'] = 'unavailable'
-                return result
-            retry_after = response.headers.get("Retry-After")
+def build_record_row(run_started_at, run_id, entity, record):
+    payload = json.dumps(record)
+    return {
+        '_run_id' : run_id,
+        '_ingested_at_utc' : run_started_at.isoformat(),
+        '_source_url' : f"{BASE_URL}/{record[entity.id_field]}",
+        '_source' : 'hf_api',
+        '_payload' : payload,
+        '_payload_sha256' : hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    }
 
-        if retry_after and retry_after.isdigit():
-            sleep_seconds = int(retry_after)
-        else:
-            sleep_seconds = min(2 ** attempt, 300)
-        time.sleep(sleep_seconds * random.uniform(0.5,1.0))
-            
-    result["status"] = "retry_exhausted"
-    return result
+def build_file_row(run_started_at, run_id, result):
+    content = result['content']
+    return {
+            '_run_id' : run_id,
+            '_ingested_at_utc' : run_started_at.isoformat(),
+            '_source_url' : f'{HUB_ROOT}/{result["repo_id"]}/resolve/main/{result["filename"]}',
+            '_source' : 'hf_raw',
+            'repo_id' : result['repo_id'],
+            'filename' : result['filename'],
+            'status' : result['status'],
+            'http_code' : result['http_code'],
+            '_payload' : content.decode('utf-8', errors='replace') if content is not None else None,
+            '_payload_sha256' : hashlib.sha256(content).hexdigest() if content is not None else None
+    }
 
 # Running the fetch and storage
-def run_once(session, watermark_path_db=None):
+def run_entity(session, entity: Entity, max_pages=None, max_repos=None):
 
     run_started_at = datetime.now(UTC)
     partition_date = run_started_at.strftime("%Y-%m-%d")
     run_id = run_started_at.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
 
     bronze_models_path = os.path.join(
-        BRONZE_ROOT, "hf_models", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+        BRONZE_ROOT, entity.bronze_dir, f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
     )
+    
     bronze_repo_files_path = os.path.join(
-        BRONZE_ROOT, "hf_repo_files", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+        BRONZE_ROOT, f"{entity.bronze_dir}_repo_files", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
     )
 
     # Loading last run watermark
-    previous_watermark = get_watermark("hf_models")
+    previous_watermark = get_watermark(entity.name)
 
     # Set the state in Database
-    start_run(run_id, "hf_models")
+    start_run(run_id, entity.name)
     
     rows_in = 0
     rows_out = 0
     model_rows = []
-    repo_file_rows = []
+    repo_file_rows = [] # renamed fetch_results
 
     try:
         # Fetching new models
-        new_models = []
-        new_watermark = None
-        overlap_cutoff = previous_watermark - timedelta(minutes=OVERLAP_MINUTES) if previous_watermark else None
+        new_records , new_watermark = collect_new_records(session, entity, previous_watermark, max_pages)
+        rows_in = len(new_records)
 
-        page_url = BASE_URL
-        params = FIRST_PAGE_PARAMS
-
-        for page in range(1,MAX_PAGES+1):
-
-            response = session.get(page_url, params=params, timeout=30)
-
-            if response.status_code == 200:
-                page_records = response.json()
-            else:
-                print(f"Failed to fetch page number {page}: {response.status_code}")
-                raise RuntimeError(f"page {page} failed : {response.status_code}")
-
-            reached_cutoff = False
-
-            for model in page_records:
-                ts = parse_ts(model['lastModified'])
-                if overlap_cutoff and ts < overlap_cutoff:
-                    reached_cutoff = True
-                    continue
-                new_models.append(model)
-                if new_watermark is None or ts > new_watermark:
-                    new_watermark = ts
-
-            print(f"page {page}: {len(page_records)} records, {len(new_models)} new_models so far")
-            if reached_cutoff:
-                break
-
-            page_url = next_link(response=response)
-            params = None
-            if page_url is None:
-                break
+        log.info("records collected", extra={"run_id": run_id, "entity": entity.name, "records": rows_in})
 
         # Fetching files
-        fetch_results = []
-        for model in new_models[:MAX_REPOS]:
+        targets = new_records if max_repos is None else new_records[:max_repos]
+        for record in targets:
             for filename in REPO_FILENAMES:
-                fetch_results.append(fetch_file(session=session, repo_id=model["id"], filename=filename))
+                result = fetch_file(session=session, repo_id=record[entity.id_field], filename=filename)
+                repo_file_rows.append(build_file_row(run_started_at, run_id, result))
                 time.sleep(0.2)
 
-        # Printing Fetch Results
-        for result in fetch_results:
-            print(f"{result['repo_id']:45} {result['filename']:12} {result['status']:16} {result['http_code']}")
-
-        # Summarizing the status counts
-        print()
-        print("Summary: ", dict(Counter(result["status"] for result in fetch_results)))
+        log.info(
+            "fetch summary",
+            extra={"run_id": run_id, "entity": entity.name,
+                   "summary": dict(Counter(r["status"] for r in repo_file_rows))},
+        )
 
         # Creating model records for bronze storage
-        for model in new_models:
-            payload = json.dumps(model)
-            model_rows.append({
-                '_run_id' : run_id,
-                '_ingested_at_utc' : run_started_at.isoformat(),
-                '_source_url' : f"{BASE_URL}/{model['id']}",
-                '_source' : 'hf_api',
-                '_payload' : payload,
-                '_payload_sha256' : hashlib.sha256(payload.encode('utf-8')).hexdigest()
-            })
-
-        # Creating file records for bronze storage
-        for fetch_result in fetch_results : 
-            content = fetch_result['content']
-            repo_file_rows.append({
-                    '_run_id' : run_id,
-                    '_ingested_at_utc' : run_started_at.isoformat(),
-                    '_source_url' : f'{HUB_ROOT}/{fetch_result["repo_id"]}/resolve/main/{fetch_result["filename"]}',
-                    '_source' : 'hf_raw',
-                    'repo_id' : fetch_result['repo_id'],
-                    'filename' : fetch_result['filename'],
-                    'status' : fetch_result['status'],
-                    'http_code' : fetch_result['http_code'],
-                    '_payload' : content.decode('utf-8', errors='replace') if content is not None else None,
-                    '_payload_sha256' : hashlib.sha256(content).hexdigest() if content is not None else None
-            })
-
-        # updating row fields
-        rows_in = len(new_models)
+        model_rows = [build_record_row(run_started_at, run_id, entity, record) for record in new_records]
         rows_out = len(model_rows) + len(repo_file_rows)
 
         # Writing files to Bronze
@@ -207,7 +151,7 @@ def run_once(session, watermark_path_db=None):
 
         # Saving the latest watermark and exit
         if new_watermark is not None:
-            set_watermark("hf_models",new_watermark)
+            set_watermark(entity.name, new_watermark)
 
         # Marking run as success at completion
         finish_run(run_id, "success", rows_in, rows_out)
@@ -219,6 +163,20 @@ def run_once(session, watermark_path_db=None):
     return {"models" : len(model_rows), "files" : len(repo_file_rows)}
 
 
-if __name__ == '__main__':
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--max-pages", type=int, default=None)
+    parser.add_argument("--max-repos", type=int, default=None)
+    args = parser.parse_args()
+
+    configure()
     connect()
-    run_once(requests.Session())
+
+    session = requests.Session()
+
+    for entity in (MODELS, DATASETS):
+        run_entity(session, entity, max_pages=args.max_pages, max_repos=args.max_repos)
+
+
+if __name__ == '__main__':
+    main()
