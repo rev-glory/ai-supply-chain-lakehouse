@@ -75,6 +75,7 @@ def fetch_file(session, repo_id, filename, repo_type="model"):
         "repo_id": repo_id, 
         "filename": filename,
         "repo_type" : repo_type,
+        "file_url" : file_url,
         "status": None, 
         "http_code": None, 
         "content": None

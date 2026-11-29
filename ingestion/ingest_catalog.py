@@ -15,7 +15,6 @@ from config.logging_setup import configure
 from config.settings import BRONZE_ROOT, OVERLAP_MINUTES
 from ingestion.hf_client import (
     DATASETS,
-    HUB_ROOT,
     MODELS,
     Entity,
     fetch_catalog_pages,
@@ -82,10 +81,11 @@ def build_file_row(run_started_at, run_id, result):
     return {
             '_run_id' : run_id,
             '_ingested_at_utc' : run_started_at.isoformat(),
-            '_source_url' : f'{HUB_ROOT}/{result["repo_id"]}/resolve/main/{result["filename"]}',
+            '_source_url' : result['file_url'],
             '_source' : 'hf_raw',
             'repo_id' : result['repo_id'],
             'filename' : result['filename'],
+            'repo_type' : result["repo_type"],
             'status' : result['status'],
             'http_code' : result['http_code'],
             '_payload' : content.decode('utf-8', errors='replace') if content is not None else None,
@@ -93,18 +93,18 @@ def build_file_row(run_started_at, run_id, result):
     }
 
 # Running the fetch and storage
-def run_entity(session, entity: Entity, max_pages=None, max_repos=None):
+def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=None, max_repos=None):
 
     run_started_at = datetime.now(UTC)
     partition_date = run_started_at.strftime("%Y-%m-%d")
     run_id = run_started_at.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
 
     bronze_models_path = os.path.join(
-        BRONZE_ROOT, entity.bronze_dir, f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+        bronze_root, entity.bronze_dir, f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
     )
     
     bronze_repo_files_path = os.path.join(
-        BRONZE_ROOT, f"{entity.bronze_dir}_repo_files", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
+        bronze_root, f"{entity.bronze_dir}_repo_files", f"ingestion_date={partition_date}/run_id={run_id}/part-0001.jsonl.gz"
     )
 
     # Loading last run watermark
@@ -129,7 +129,7 @@ def run_entity(session, entity: Entity, max_pages=None, max_repos=None):
         targets = new_records if max_repos is None else new_records[:max_repos]
         for record in targets:
             for filename in REPO_FILENAMES:
-                result = fetch_file(session=session, repo_id=record[entity.id_field], filename=filename)
+                result = fetch_file(session=session, repo_id=record[entity.id_field], filename=filename, repo_type=entity.repo_type)
                 repo_file_rows.append(build_file_row(run_started_at, run_id, result))
                 time.sleep(0.2)
 
@@ -175,7 +175,7 @@ def main():
     session = requests.Session()
 
     for entity in (MODELS, DATASETS):
-        run_entity(session, entity, max_pages=args.max_pages, max_repos=args.max_repos)
+        run_entity(session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos)
 
 
 if __name__ == '__main__':
