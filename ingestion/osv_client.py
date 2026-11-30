@@ -69,7 +69,7 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
                 part_rows, part_no = [], part_no + 1
 
     if part_rows:
-        write_jsonl_gz(os.path.join(out_dir, f"part={part_no:04d}.jsonl.gz"), part_rows)
+        write_jsonl_gz(os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz"), part_rows)
         total += len(part_rows)
 
     return (total, newest)
@@ -231,7 +231,7 @@ def bootstrap_and_set_watermark(zip_path):
     return count
 
 def run_osv_pipeline(session, zip_target='data/temp/all.zip'):
-    if get_watermark("osv_pypi_advisories"):
+    if not get_watermark("osv_pypi_advisories"):
         os.makedirs(os.path.dirname(zip_target), exist_ok=True)
         download_and_bootstrap_all_zip(
             session, 
