@@ -20,6 +20,7 @@ from ingestion.hf_client import (
     fetch_catalog_pages,
     fetch_file,
 )
+from ingestion.osv_client import run_osv_pipeline
 from ingestion.state_store import (
     connect,
     finish_run,
@@ -167,6 +168,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-pages", type=int, default=None)
     parser.add_argument("--max-repos", type=int, default=None)
+    parser.add_argument("--skip-osv", action="store_true")
     args = parser.parse_args()
 
     configure()
@@ -177,6 +179,13 @@ def main():
     for entity in (MODELS, DATASETS):
         run_entity(session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos)
 
+    if not args.skip_osv:
+        run_osv_pipeline(session)
+
 
 if __name__ == '__main__':
     main()
+    
+
+
+# python -c "import requests; from config.logging_setup import configure; from ingestion import osv_client; from ingestion.state_store import connect; configure(); connect(); print(osv_client.run_osv(requests.Session()))"

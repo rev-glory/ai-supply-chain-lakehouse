@@ -48,7 +48,8 @@ def test_writes_streamed_chunks_to_target(tmp_path):
     seen = {}
 
     def capture(path):
-        seen["bytes"] = open(path, "rb").read()
+        with open(path, "rb") as f:
+            seen["bytes"] = f.read()
         return 0
 
     osv_client.download_all_zip(session, target, free_space=plenty_of_space, bootstrap=capture)

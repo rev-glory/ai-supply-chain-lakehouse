@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import json
 import zipfile
+from datetime import UTC, datetime
 
 from ingestion import osv_client
 
@@ -24,22 +25,27 @@ REQUIRED_KEYS = {
     "_source", "_payload", "_payload_sha256",
 }
 
+MODIFIED = "2026-11-10T09:00:00Z"
+
 def test_one_row_per_json_entry(tmp_path):
     zip_path = build_zip(tmp_path / "all.zip", {
-        "PYSEC-1.json": '{"id": "PYSEC-1"}',
-        "PYSEC-2.json": '{"id": "PYSEC-2"}',
+        "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
+        "PYSEC-2.json": '{"id": "PYSEC-2", "modified": "2026-11-10T09:00:00Z"}',
     })
 
-    osv_client.osv_bootstrap_from_zip(
+    total, _ = osv_client.osv_bootstrap_from_zip(
         zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
     )
 
     rows = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")
+    assert total == 2
     assert len(rows) == 2
 
 
 def test_rows_have_six_required_keys(tmp_path):
-    zip_path = build_zip(tmp_path / "all.zip", {"PYSEC-1.json": '{"id": "PYSEC-1"}'})
+    zip_path = build_zip(tmp_path / "all.zip", {
+        "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
+    })
 
     osv_client.osv_bootstrap_from_zip(
         zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
@@ -51,7 +57,7 @@ def test_rows_have_six_required_keys(tmp_path):
 
 
 def test_hash_matches_raw_bytes(tmp_path):
-    raw = '{"id": "PYSEC-1", "summary": "x"}'
+    raw = '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z", "summary": "x"}'
     zip_path = build_zip(tmp_path / "all.zip", {"PYSEC-1.json": raw})
 
     osv_client.osv_bootstrap_from_zip(
@@ -65,7 +71,7 @@ def test_hash_matches_raw_bytes(tmp_path):
 
 def test_non_json_entries_are_skipped(tmp_path):
     zip_path = build_zip(tmp_path / "all.zip", {
-        "PYSEC-1.json": '{"id": "PYSEC-1"}',
+        "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
         "README.txt": "not an advisory",
     })
 
@@ -75,4 +81,25 @@ def test_non_json_entries_are_skipped(tmp_path):
 
     rows = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")
     assert len(rows) == 1
-    assert rows[0]["_payload"] == '{"id": "PYSEC-1"}'
+    assert rows[0]["_payload"] == '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}'
+
+def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path):
+    t1 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 11, 11, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 11, 12, 9, 0, tzinfo=UTC)
+
+    def iso(ts):
+        return ts.isoformat().replace("+00:00", "Z")
+
+    zip_path = build_zip(tmp_path / "all.zip", {
+        "PYSEC-B.json": f'{{"id": "PYSEC-B", "modified": "{iso(t2)}"}}',
+        "PYSEC-C.json": f'{{"id": "PYSEC-C", "modified": "{iso(t3)}"}}',
+        "PYSEC-A.json": f'{{"id": "PYSEC-A", "modified": "{iso(t1)}"}}',
+    })
+
+    total, newest = osv_client.osv_bootstrap_from_zip(
+        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
+    )
+
+    assert total == 3
+    assert newest == t3
