@@ -21,3 +21,10 @@ docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server loca
 ```
 docker compose exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name hf.models.changes --describe
 ```
+
+Topic names
+```
+hf.models.changes
+hf.datasets.changes
+osv.pypi.changes
+```

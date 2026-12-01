@@ -12,6 +12,7 @@ from uuid import uuid4
 from config.settings import BRONZE_ROOT
 from ingestion.state_store import finish_run, get_watermark, set_watermark, start_run
 from ingestion.timeutil import parse_ts
+from ingestion.kafka_producer import publish_records, OSV_TOPIC
 
 log = logging.getLogger(__name__)
 
@@ -155,7 +156,7 @@ def select_changed(rows, watermark, overlap_days=1):
     return [row for row in rows if row[0] >= overlap_cutoff]
         
             
-def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None):
+def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
     """Incremental OSV sync: fetch changed advisories since the stored watermark."""
     started = datetime.now(UTC)
     run_id = run_id or started.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
@@ -217,6 +218,19 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None):
 
         if newest is not None:
             set_watermark(WATERMARK_KEY, newest)
+
+            # if publish fails here, the watermark has already moved, so the next run skips these advisories. Bronze still has them.
+            if producer is not None and changed:
+                events = [
+                    {
+                        "advisory_id": advisory_id,
+                        "modified": ts.isoformat(),
+                        "run_id": run_id,
+                    }
+                    for ts, advisory_id in changed
+                ]
+                publish_records(producer, OSV_TOPIC, events, key_field="advisory_id")
+
         finish_run(run_id, "success", rows_in, rows_out)
     except Exception:
         finish_run(run_id, "failed", rows_in, rows_out)
@@ -230,7 +244,7 @@ def bootstrap_and_set_watermark(zip_path):
         set_watermark(WATERMARK_KEY, newest)
     return count
 
-def run_osv_pipeline(session, zip_target='data/temp/all.zip'):
+def run_osv_pipeline(session, zip_target='data/temp/all.zip', producer=None):
     if not get_watermark("osv_pypi_advisories"):
         os.makedirs(os.path.dirname(zip_target), exist_ok=True)
         download_and_bootstrap_all_zip(
@@ -239,4 +253,4 @@ def run_osv_pipeline(session, zip_target='data/temp/all.zip'):
             bootstrap=bootstrap_and_set_watermark,
             )
 
-    run_osv(session, bronze_root=BRONZE_ROOT) 
+    run_osv(session, bronze_root=BRONZE_ROOT, producer=producer) 

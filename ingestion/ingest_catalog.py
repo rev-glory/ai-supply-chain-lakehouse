@@ -29,6 +29,12 @@ from ingestion.state_store import (
     start_run,
 )
 from ingestion.timeutil import parse_ts
+from ingestion.kafka_producer import (
+    HF_DATASETS_TOPIC,
+    HF_MODELS_TOPIC,
+    make_producer,
+    publish_records,
+)
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +100,7 @@ def build_file_row(run_started_at, run_id, result):
     }
 
 # Running the fetch and storage
-def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=None, max_repos=None):
+def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=None, max_repos=None, producer=None):
 
     run_started_at = datetime.now(UTC)
     partition_date = run_started_at.strftime("%Y-%m-%d")
@@ -154,6 +160,11 @@ def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=Non
         if new_watermark is not None:
             set_watermark(entity.name, new_watermark)
 
+            # if publish fails here, the watermark has already moved, so the next run skips these records. Bronze still has them, so they can be replayed from Bronze.
+            if producer is not None and new_records:
+                topic = HF_MODELS_TOPIC if entity.name == "hf_models" else HF_DATASETS_TOPIC
+                publish_records(producer, topic, new_records, key_field=entity.id_field)
+
         # Marking run as success at completion
         finish_run(run_id, "success", rows_in, rows_out)
 
@@ -175,12 +186,13 @@ def main():
     connect()
 
     session = requests.Session()
+    producer = make_producer()
 
     for entity in (MODELS, DATASETS):
-        run_entity(session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos)
+        run_entity(session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos, producer=producer)
 
     if not args.skip_osv:
-        run_osv_pipeline(session)
+        run_osv_pipeline(session, producer=producer)
 
 
 if __name__ == '__main__':
