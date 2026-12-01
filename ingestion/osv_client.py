@@ -10,9 +10,9 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from config.settings import BRONZE_ROOT
+from ingestion.kafka_producer import OSV_TOPIC, publish_records
 from ingestion.state_store import finish_run, get_watermark, set_watermark, start_run
 from ingestion.timeutil import parse_ts
-from ingestion.kafka_producer import publish_records, OSV_TOPIC
 
 log = logging.getLogger(__name__)
 
@@ -217,9 +217,6 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
         rows_out = len(rows)
 
         if newest is not None:
-            set_watermark(WATERMARK_KEY, newest)
-
-            # if publish fails here, the watermark has already moved, so the next run skips these advisories. Bronze still has them.
             if producer is not None and changed:
                 events = [
                     {
@@ -230,6 +227,8 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
                     for ts, advisory_id in changed
                 ]
                 publish_records(producer, OSV_TOPIC, events, key_field="advisory_id")
+                
+            set_watermark(WATERMARK_KEY, newest)
 
         finish_run(run_id, "success", rows_in, rows_out)
     except Exception:

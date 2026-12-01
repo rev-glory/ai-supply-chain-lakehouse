@@ -129,8 +129,7 @@ def test_run_entity_publish_failure_marks_run_failed(env):
         )
 
     assert run_statuses(env) == ["failed"]
-    # Documents the known gap: the watermark moved before publish failed.
-    assert state_store.get_watermark("hf_models") is not None
+    assert state_store.get_watermark("hf_models") is None
 
 
 
@@ -160,8 +159,7 @@ def test_run_osv_publish_failure_marks_run_failed(env):
         )
 
     assert run_statuses(env) == ["failed"]
-    # Documents the known gap: the watermark moved before publish failed.
-    assert state_store.get_watermark(WATERMARK_KEY) is not None
+    assert state_store.get_watermark(WATERMARK_KEY) is None
 
 
 def test_run_osv_empty_csv_publishes_nothing(env):

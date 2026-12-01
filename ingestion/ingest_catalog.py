@@ -20,6 +20,12 @@ from ingestion.hf_client import (
     fetch_catalog_pages,
     fetch_file,
 )
+from ingestion.kafka_producer import (
+    HF_DATASETS_TOPIC,
+    HF_MODELS_TOPIC,
+    make_producer,
+    publish_records,
+)
 from ingestion.osv_client import run_osv_pipeline
 from ingestion.state_store import (
     connect,
@@ -29,12 +35,6 @@ from ingestion.state_store import (
     start_run,
 )
 from ingestion.timeutil import parse_ts
-from ingestion.kafka_producer import (
-    HF_DATASETS_TOPIC,
-    HF_MODELS_TOPIC,
-    make_producer,
-    publish_records,
-)
 
 log = logging.getLogger(__name__)
 
@@ -158,12 +158,11 @@ def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=Non
 
         # Saving the latest watermark and exit
         if new_watermark is not None:
-            set_watermark(entity.name, new_watermark)
-
-            # if publish fails here, the watermark has already moved, so the next run skips these records. Bronze still has them, so they can be replayed from Bronze.
             if producer is not None and new_records:
                 topic = HF_MODELS_TOPIC if entity.name == "hf_models" else HF_DATASETS_TOPIC
                 publish_records(producer, topic, new_records, key_field=entity.id_field)
+
+            set_watermark(entity.name, new_watermark)
 
         # Marking run as success at completion
         finish_run(run_id, "success", rows_in, rows_out)

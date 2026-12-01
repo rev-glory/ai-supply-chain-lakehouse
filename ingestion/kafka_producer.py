@@ -4,7 +4,7 @@ import os
 
 log = logging.getLogger(__name__)
 
-KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
 FLUSH_TIMEOUT_S = 30.0
 
 HF_MODELS_TOPIC = "hf.models.changes"
