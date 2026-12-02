@@ -12,7 +12,7 @@ from uuid import uuid4
 import requests
 
 from config.logging_setup import configure
-from config.settings import BRONZE_ROOT, OVERLAP_MINUTES
+from config.settings import BRONZE_ROOT, HF_TOKEN, OVERLAP_MINUTES
 from ingestion.hf_client import (
     DATASETS,
     MODELS,
@@ -173,6 +173,12 @@ def run_entity(session, entity: Entity, bronze_root = BRONZE_ROOT, max_pages=Non
 
     return {"models" : len(model_rows), "files" : len(repo_file_rows)}
 
+def build_hf_session(token=HF_TOKEN):
+    """Session for Hugging Face calls. Adds the token only when one is set."""
+    session = requests.Session()
+    if token:
+        session.headers["Authorization"] = f"Bearer {token}"
+    return session
 
 def main():
     parser = argparse.ArgumentParser()
@@ -184,14 +190,17 @@ def main():
     configure()
     connect()
 
-    session = requests.Session()
+    hf_session = build_hf_session()
+    osv_session = requests.Session()
     producer = make_producer()
 
+    log.info("hf auth", extra={"authenticated": bool(HF_TOKEN)})
+
     for entity in (MODELS, DATASETS):
-        run_entity(session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos, producer=producer)
+        run_entity(hf_session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos, producer=producer)
 
     if not args.skip_osv:
-        run_osv_pipeline(session, producer=producer)
+        run_osv_pipeline(osv_session, producer=producer)
 
 
 if __name__ == '__main__':
