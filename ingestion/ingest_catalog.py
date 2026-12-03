@@ -40,7 +40,18 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://huggingface.co/api/models"
 
-FIRST_PAGE_PARAMS = {"sort": "lastModified", "direction": -1, "limit": 20}
+BASE_PARAMS = {"sort": "lastModified", "direction": -1, "limit": 20}
+MODEL_EXPAND = [
+    "author", "createdAt", "lastModified", "downloads", "downloadsAllTime",
+    "likes", "tags", "library_name", "gated", "private", "siblings",
+]
+DATASET_EXPAND = [
+    "author", "createdAt", "lastModified", "downloads", "downloadsAllTime",
+    "likes", "tags", "gated", "private", "siblings",
+]
+
+MODEL_FIRST_PAGE_PARAMS = {**BASE_PARAMS, "expand[]": MODEL_EXPAND}
+DATASET_FIRST_PAGE_PARAMS = {**BASE_PARAMS, "expand[]": DATASET_EXPAND}
 
 REPO_FILENAMES = ["README.md" , "config.json"]
 
@@ -55,8 +66,9 @@ def collect_new_records(session, entity, prev_watermark, max_pages=None):
     """Return (new_records, new_watermark). Keeps records at or after the cutoff."""
     overlap_cutoff = prev_watermark - timedelta(minutes=OVERLAP_MINUTES) if prev_watermark else None
     new_records , new_watermark = [], None
+    params = MODEL_FIRST_PAGE_PARAMS if entity.name == "hf_models" else DATASET_FIRST_PAGE_PARAMS
 
-    for page in fetch_catalog_pages(session, entity, FIRST_PAGE_PARAMS, max_pages):
+    for page in fetch_catalog_pages(session, entity, params, max_pages):
         reached_cutoff = False
         for record in page:
             ts = parse_ts(record['lastModified'])

@@ -3,7 +3,7 @@ export
 
 # Sampling defaults: keep local runs small. Override with SAMPLE_PAGES=... make ingest-sample
 SAMPLE_PAGES ?= 3
-SAMPLE_REPOS ?= 50
+SAMPLE_REPOS ?= 5
 
 .PHONY: help up down topics ingest-sample ingest test-unit lint check clean
 
