@@ -238,3 +238,7 @@ pdm.lock
 .cache/
 .cache-loader/
 .parcel-cache/
+
+
+
+!licence_mapping.csv
