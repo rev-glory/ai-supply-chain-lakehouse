@@ -114,11 +114,7 @@ def check_mapping_status_consistent(silver, mapping):
     for r in rows:
         key, status = r["license_key"], r["mapping_status"]
         in_csv = key in mapping if key is not None else False
-        if status == "missing" and key is not None:
-            problems.append((key, status))
-        elif status == "unmapped" and in_csv:
-            problems.append((key, status))
-        elif status == "mapped" and not in_csv:
+        if status == "missing" and key is not None or status == "unmapped" and in_csv or status == "mapped" and not in_csv:
             problems.append((key, status))
     record("mapping_status agrees with the CSV", not problems,
            f"{len(problems)} inconsistent" if problems else "")

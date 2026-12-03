@@ -5,10 +5,25 @@ export
 SAMPLE_PAGES ?= 3
 SAMPLE_REPOS ?= 5
 
-.PHONY: help up down topics ingest-sample ingest test-unit lint check clean
+.PHONY: help up down topics ingest-sample ingest test-unit lint check \
+        silver silver-models silver-licenses silver-lineage \
+        silver-check silver-check-models silver-check-licenses silver-check-lineage \
+        clean clean-silver
 
 help:
-	@echo "Targets: up down topics ingest-sample ingest test-unit lint check clean"
+	@echo "Targets:"
+	@echo "  up                 Start (or create) the Kafka container and wait for health"
+	@echo "  down               Stop Docker Compose and the kafka container"
+	@echo "  topics             Create the three Kafka topics"
+	@echo "  ingest-sample      Small Hugging Face sample run (no OSV)"
+	@echo "  ingest             Full catalog run (long)"
+	@echo "  test-unit          Run unit tests"
+	@echo "  lint               Run ruff"
+	@echo "  check              lint + test-unit"
+	@echo "  silver             Build all Silver tables in dependency order"
+	@echo "  silver-check       Run all Silver checks"
+	@echo "  clean              Remove temp and cache folders"
+	@echo "  clean-silver       Remove Silver Delta tables (Bronze and state are kept)"
 
 up:
 	@if [ -n "$$(docker ps -aq -f name=^kafka$$)" ]; then \
@@ -49,10 +64,40 @@ test-unit:
 	python -m pytest tests/unit -q
 
 lint:
-	ruff check ingestion config scripts tests
+	ruff check ingestion config scripts spark_jobs tests
 
 check: lint test-unit
+
+# ---- Silver layer (Spark + Delta). Order matters: lineage reads silver.models. ----
+
+silver: silver-models silver-licenses silver-lineage
+
+silver-models:
+	python -m spark_jobs.silver_models
+
+silver-licenses:
+	python -m spark_jobs.silver_model_licenses
+
+silver-lineage:
+	python -m spark_jobs.silver_model_lineage_edges
+
+# Checks run after the builds. Each exits non-zero on any FAIL, which stops make.
+silver-check: silver-check-models silver-check-licenses silver-check-lineage
+
+silver-check-models:
+	python -m scripts.spot_check_silver_models
+
+silver-check-licenses:
+	python -m scripts.check_silver_model_licenses
+
+silver-check-lineage:
+	python -m scripts.check_silver_model_lineage_edges
 
 clean:
 	rm -rf data/temp .pytest_cache .ruff_cache
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
+
+# Removes Silver Delta tables so the build can be tested from scratch.
+# Does not touch Bronze or state.db. Rejected rows are replaced by each job on rerun.
+clean-silver:
+	rm -rf data/silver

@@ -12,9 +12,9 @@ import json
 import os
 import random
 
+from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from delta import configure_spark_with_delta_pip
 
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
 SILVER_MODELS = os.path.join("data", "silver", "models")
