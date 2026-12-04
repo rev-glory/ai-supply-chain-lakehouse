@@ -20,11 +20,9 @@ import sys
 import uuid
 from datetime import UTC, datetime
 
-
 from delta import DeltaTable
 
 from config.settings import STATE_DB_PATH
-
 from spark_jobs.silver_model_licenses import build_spark
 
 PUBLISHED = os.path.join("data", "gold")

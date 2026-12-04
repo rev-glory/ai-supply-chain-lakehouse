@@ -10,7 +10,12 @@ import sys
 
 from pyspark.sql import functions as F
 
-from spark_jobs.gold_tables import MAX_DEPTH, RESTRICTED_BUCKETS, UNKNOWN_LICENSE, gold_path
+from spark_jobs.gold_tables import (
+    MAX_DEPTH,
+    RESTRICTED_BUCKETS,
+    UNKNOWN_LICENSE,
+    gold_path,
+)
 from spark_jobs.silver_model_licenses import build_spark
 
 REPORTS = os.path.join(os.environ.get("GOLD_ROOT", os.path.join("data", "gold")), "reports")

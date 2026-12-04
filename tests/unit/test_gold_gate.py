@@ -9,6 +9,7 @@ import pytest
 
 from scripts.gold_gate import count_failures, decide, promote
 
+
 def make_root(base, name, content):
     path = base / name
     path.mkdir()
