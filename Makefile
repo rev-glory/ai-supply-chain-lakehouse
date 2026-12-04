@@ -5,10 +5,10 @@ export
 SAMPLE_PAGES ?= 3
 SAMPLE_REPOS ?= 5
 
-.PHONY: help up down topics ingest-sample ingest test-unit lint check \
+.PHONY: help up down topics ingest-sample ingest test-unit test-spark lint check \
         silver silver-models silver-licenses silver-lineage \
         silver-check silver-check-models silver-check-licenses silver-check-lineage \
-        gold \
+        gold gold-check gold-gate gold-gate-demo \
         pipeline \
         clean clean-silver clean-gold
 
@@ -31,6 +31,9 @@ help:
 	@echo "  clean              Remove temp and cache folders"
 	@echo "  clean-silver       Remove Silver Delta tables (Bronze and state are kept)"
 	@echo "  clean-gold         Remove Gold tables and reports (Silver, Bronze and state are kept)"
+	@echo "  gold-gate          Build Gold into staging, check, promote only if all pass"
+	@echo "  gold-gate-demo     Same gate with a deliberate failure (should block)"
+	@echo "  test-spark         Run Spark fixture tests (bridge)"
 
 up:
 	@if [ -n "$$(docker ps -aq -f name=^kafka$$)" ]; then \
@@ -108,12 +111,21 @@ gold:
 gold-check:
 	python -m scripts.check_gold
 
+# Build into staging, check, and promote only if every check passes.
+gold-gate:
+	python -m scripts.gold_gate
+
+# Demo: same gate, but breaks one staging row first. Expected result: blocked,
+# with the published Gold tables unchanged.
+gold-gate-demo:
+	GOLD_GATE_BREAK=1 python -m scripts.gold_gate
+
 # Spark-backed tests (bridge fixtures). Slower than test-unit, so not part of check.
 test-spark:
 	python -m pytest tests/spark -q
 
-# Silver, then Gold, then the Gold check. Use this for a full rebuild from Bronze.
-pipeline: silver gold gold-check
+# Silver, then the gated Gold build. Use this for a full rebuild from Bronze.
+pipeline: silver gold-gate
 
 clean:
 	rm -rf data/temp .pytest_cache .ruff_cache
@@ -126,4 +138,4 @@ clean-silver:
 
 # Removes Gold tables and reports. Gold is rebuilt from Silver, so this is always safe.
 clean-gold:
-	rm -rf data/gold
+	rm -rf data/gold data/gold_staging data/gold_previous

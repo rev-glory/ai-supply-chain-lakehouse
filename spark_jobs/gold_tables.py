@@ -28,7 +28,7 @@ from pyspark.sql import functions as F
 from spark_jobs.silver_model_licenses import build_spark
 
 SILVER_ROOT = os.path.join("data", "silver")
-GOLD_ROOT = os.path.join("data", "gold")
+GOLD_ROOT = os.environ.get("GOLD_ROOT", os.path.join("data", "gold"))
 REPORT_ROOT = os.path.join(GOLD_ROOT, "reports")
 LICENSE_MAPPING = os.path.join("config", "licence_mapping.csv")
 
