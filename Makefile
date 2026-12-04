@@ -8,7 +8,9 @@ SAMPLE_REPOS ?= 5
 .PHONY: help up down topics ingest-sample ingest test-unit lint check \
         silver silver-models silver-licenses silver-lineage \
         silver-check silver-check-models silver-check-licenses silver-check-lineage \
-        clean clean-silver
+        gold \
+        pipeline \
+        clean clean-silver clean-gold
 
 help:
 	@echo "Targets:"
@@ -22,8 +24,13 @@ help:
 	@echo "  check              lint + test-unit"
 	@echo "  silver             Build all Silver tables in dependency order"
 	@echo "  silver-check       Run all Silver checks"
+	@echo "  gold               Build Gold tables and reports from Silver"
+	@echo "  gold-check         Run Gold checks"
+	@echo "  test-spark         Run Spark fixture tests (bridge)"
+	@echo "  pipeline           Build Silver, then Gold"
 	@echo "  clean              Remove temp and cache folders"
 	@echo "  clean-silver       Remove Silver Delta tables (Bronze and state are kept)"
+	@echo "  clean-gold         Remove Gold tables and reports (Silver, Bronze and state are kept)"
 
 up:
 	@if [ -n "$$(docker ps -aq -f name=^kafka$$)" ]; then \
@@ -93,6 +100,21 @@ silver-check-licenses:
 silver-check-lineage:
 	python -m scripts.check_silver_model_lineage_edges
 
+# ---- Gold layer (Spark + Delta). Reads Silver and config/license_mapping.csv. ----
+
+gold:
+	python -m spark_jobs.gold_tables
+
+gold-check:
+	python -m scripts.check_gold
+
+# Spark-backed tests (bridge fixtures). Slower than test-unit, so not part of check.
+test-spark:
+	python -m pytest tests/spark -q
+
+# Silver, then Gold, then the Gold check. Use this for a full rebuild from Bronze.
+pipeline: silver gold gold-check
+
 clean:
 	rm -rf data/temp .pytest_cache .ruff_cache
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
@@ -101,3 +123,7 @@ clean:
 # Does not touch Bronze or state.db. Rejected rows are replaced by each job on rerun.
 clean-silver:
 	rm -rf data/silver
+
+# Removes Gold tables and reports. Gold is rebuilt from Silver, so this is always safe.
+clean-gold:
+	rm -rf data/gold
