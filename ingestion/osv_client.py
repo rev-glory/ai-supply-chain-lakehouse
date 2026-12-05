@@ -4,12 +4,12 @@ import json
 import logging
 import os
 import shutil
-import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from config.settings import BRONZE_ROOT
+from config.settings import BRONZE_ROOT, OSV_FETCH_CONCURRENCY
 from ingestion.kafka_producer import OSV_TOPIC, publish_records
 from ingestion.state_store import finish_run, get_watermark, set_watermark, start_run
 from ingestion.timeutil import parse_ts
@@ -26,6 +26,8 @@ DISK_MARGIN = 1.1  # require 10% headroom over the reported size
 CSV_URL = "https://storage.googleapis.com/osv-vulnerabilities/PyPI/modified_id.csv"
 ADVISORY_URL = "https://storage.googleapis.com/osv-vulnerabilities/PyPI/{}.json"
 WATERMARK_KEY = "osv_pypi_advisories"
+BOOTSTRAP_KEY = "osv_pypi_bootstrap"
+
 
 def write_jsonl_gz(path, rows):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -155,7 +157,23 @@ def select_changed(rows, watermark, overlap_days=1):
 
     return [row for row in rows if row[0] >= overlap_cutoff]
         
-            
+def fetch_advisories(session, advisory_ids, workers=OSV_FETCH_CONCURRENCY):
+    def work(advisory_id):
+        response = session.get(ADVISORY_URL.format(advisory_id), timeout=60)
+        return advisory_id, response.status_code, response.content
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(work, aid) for aid in advisory_ids]
+        results = []
+        try:
+            for fut in futures:
+                results.append(fut.result())
+        except Exception:
+            for fut in futures:
+                fut.cancel()
+            raise
+        return results
+
 def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
     """Incremental OSV sync: fetch changed advisories since the stored watermark."""
     started = datetime.now(UTC)
@@ -180,18 +198,17 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
             "to_fetch": rows_in, "previous_watermark": str(previous_watermark),
         })
 
+        advisory_ids = [advisory_id for _, advisory_id in changed]
+        results = fetch_advisories(session, advisory_ids)
+
         rows = []
         newest = None
-        began = time.monotonic()
-        for index , (ts, advisory_id) in enumerate(changed, start=1):
-            response = session.get(ADVISORY_URL.format(advisory_id), timeout=60)
-            if response.status_code != 200:
+        for (ts, _), (advisory_id, status, raw) in zip(changed, results):
+            if status != 200:
                 log.error("advisory fetch failed", extra={
-                    "run_id": run_id, "advisory_id": advisory_id,
-                    "http_code": response.status_code,
+                    "run_id": run_id, "advisory_id": advisory_id, "http_code": status,
                 })
-                raise RuntimeError(f"advisory {advisory_id} failed: {response.status_code}")
-            raw = response.content
+                raise RuntimeError(f"advisory {advisory_id} failed: {status}")
             rows.append({
                 "_run_id": run_id,
                 "_ingested_at_utc": started.isoformat(),
@@ -204,13 +221,9 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
             if newest is None or ts > newest:
                 newest = ts
 
-            if index % 100 == 0 or index == rows_in:
-                elapsed = time.monotonic() - began
-                log.info("osv progress", extra={
-                    "run_id": run_id, "done": index, "total": rows_in,
-                    "elapsed_s": round(elapsed, 1),
-                    "per_item_s": round(elapsed / index, 3),
-                })
+        log.info("osv fetch summary", extra={
+            "run_id": run_id, "fetched": len(rows), "workers": OSV_FETCH_CONCURRENCY,
+        })
 
         if rows:
             write_jsonl_gz(os.path.join(out_dir, "part-0001.jsonl.gz"), rows)
@@ -243,13 +256,15 @@ def bootstrap_and_set_watermark(zip_path):
         set_watermark(WATERMARK_KEY, newest)
     return count
 
-def run_osv_pipeline(session, zip_target='data/temp/all.zip', producer=None):
-    if not get_watermark("osv_pypi_advisories"):
+def run_osv_pipeline(session, zip_target='data/temp/all.zip', producer=None, force_bootstrap=False):
+    if force_bootstrap or get_watermark(BOOTSTRAP_KEY) is None:
+        log.info("osv bootstrap starting", extra={"forced": force_bootstrap})
         os.makedirs(os.path.dirname(zip_target), exist_ok=True)
-        download_and_bootstrap_all_zip(
-            session, 
-            zip_target, 
-            bootstrap=bootstrap_and_set_watermark,
-            )
+        count = download_and_bootstrap_all_zip(
+            session, zip_target, bootstrap=bootstrap_and_set_watermark,
+        )
+        # Recorded only after the zip loaded successfully and was deleted
+        set_watermark(BOOTSTRAP_KEY, datetime.now(UTC))
+        log.info("osv bootstrap done", extra={"rows": count})
 
-    run_osv(session, bronze_root=BRONZE_ROOT, producer=producer) 
+    run_osv(session, bronze_root=BRONZE_ROOT, producer=producer)
