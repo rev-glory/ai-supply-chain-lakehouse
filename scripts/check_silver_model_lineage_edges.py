@@ -94,7 +94,7 @@ def classify_tag(child, tag, known_ids):
         return None, "malformed_tag"
     if child == parent:
         return None, "self_reference"
-    if child not in known_ids:
+    if relation != "dataset" and child not in known_ids:
         return None, "child_not_in_models"
     if relation != "dataset" and parent not in known_ids:
         return None, "parent_not_in_sample"
