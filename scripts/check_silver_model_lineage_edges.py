@@ -26,9 +26,9 @@ SILVER_EDGES = os.path.join("data", "silver", "model_lineage_edges")
 SOURCE_TABLE = "silver.model_lineage_edges"
 
 ALLOWED_RELATIONS = {"finetune", "quantized", "adapter", "merge", "base", "dataset"}
-# Accept both names so the check still passes before and after the
-# orphan_parent -> parent_not_in_sample rename.
-ALLOWED_REASONS = {"malformed_tag", "self_reference", "orphan_parent", "parent_not_in_sample"}
+
+ALLOWED_REASONS = {"malformed_tag", "self_reference", "orphan_parent",
+                   "parent_not_in_sample", "child_not_in_models"}
 
 RELATION_RE = re.compile(r"^base_model:(finetune|quantized|adapter|merge):")
 BASE_PREFIX_RE = re.compile(r"^base_model:(?:(?:finetune|quantized|adapter|merge):)?")
@@ -94,6 +94,8 @@ def classify_tag(child, tag, known_ids):
         return None, "malformed_tag"
     if child == parent:
         return None, "self_reference"
+    if child not in known_ids:
+        return None, "child_not_in_models"
     if relation != "dataset" and parent not in known_ids:
         return None, "parent_not_in_sample"
     return (child, parent, relation), None
@@ -111,6 +113,20 @@ def recompute(bronze_tags, known_ids):
             elif reason is not None:
                 rejects.add((child, tag, reason))
     return valid, rejects
+
+def silver_edge_set(edges_df):
+    """Silver edges as lowercase tuples, so they compare with the recomputed set."""
+    return {
+        (r.child_id.lower(), r.parent_id.lower(), r.relation_type)
+        for r in edges_df.select("child_id", "parent_id", "relation_type").collect()
+    }
+
+
+def silver_reject_set(rejects_df):
+    return {
+        (r.child_id.lower(), r.raw_tag, r.reason)
+        for r in rejects_df.select("child_id", "raw_tag", "reason").collect()
+    }
 
 
 def check_no_duplicates(edges):
@@ -132,24 +148,28 @@ def check_allowed_relations(edges):
 
 
 def check_children_exist(edges, known):
-    orphan_children = edges.join(known, F.col("child_id") == F.col("known_id"), "left_anti").count()
+    """Compare case-insensitively: the table stores canonical casing, `known` is lowercase."""
+    orphan_children = edges.join(
+        known, F.lower(F.col("child_id")) == F.col("known_id"), "left_anti"
+    ).count()
     record("every child_id exists in silver.models", orphan_children == 0,
            f"{orphan_children} missing")
 
 
 def check_model_parents_exist(edges, known):
-    """Every non-dataset parent must be a model in silver.models."""
+    """Every non-dataset parent must be a model in silver.models (case-insensitive)."""
     model_edges = edges.filter(F.col("relation_type") != "dataset")
     missing = model_edges.join(
-        known, F.col("parent_id") == F.col("known_id"), "left_anti"
+        known, F.lower(F.col("parent_id")) == F.col("known_id"), "left_anti"
     ).count()
     record("every model-type parent exists in silver.models", missing == 0,
            f"{missing} missing")
 
 
 def check_valid_set_matches_recompute(edges, expected_valid):
+    """Lowercase the table side so it compares with the lowercase recomputed set."""
     actual = {
-        (r["child_id"], r["parent_id"], r["relation_type"])
+        (r["child_id"].lower(), r["parent_id"].lower(), r["relation_type"])
         for r in edges.select("child_id", "parent_id", "relation_type").collect()
     }
     only_actual = actual - expected_valid
@@ -160,7 +180,6 @@ def check_valid_set_matches_recompute(edges, expected_valid):
         f"extra in table: {len(only_actual)}, missing from table: {len(only_expected)}",
     )
 
-
 def check_reject_store(expected_rejects):
     with sqlite3.connect(STATE_DB_PATH) as conn:
         rows = conn.execute(
@@ -168,22 +187,22 @@ def check_reject_store(expected_rejects):
             (SOURCE_TABLE,),
         ).fetchall()
 
-    stored = set(rows)
-    stored_set = {(child, tag, reason) for child, tag, reason in stored}
+    # Lowercase the stored child so it matches the recomputed (lowercase) keys
+    stored = {(child.lower(), tag, reason) for child, tag, reason in rows}
 
     record(
         "reject count matches independent recomputation",
-        len(stored) == len(expected_rejects),
-        f"store={len(stored)}, recomputed={len(expected_rejects)}",
+        len(rows) == len(expected_rejects),
+        f"store={len(rows)}, recomputed={len(expected_rejects)}",
     )
     record(
         "reject rows match independent recomputation",
-        stored_set == expected_rejects,
-        f"only in store: {len(stored_set - expected_rejects)}, "
-        f"only recomputed: {len(expected_rejects - stored_set)}",
+        stored == expected_rejects,
+        f"only in store: {len(stored - expected_rejects)}, "
+        f"only recomputed: {len(expected_rejects - stored)}",
     )
 
-    reasons = {reason for _, _, reason in stored_set}
+    reasons = {reason for _, _, reason in stored}
     record("reject reasons are in the allowed set", reasons <= ALLOWED_REASONS,
            f"seen: {sorted(reasons)}")
 

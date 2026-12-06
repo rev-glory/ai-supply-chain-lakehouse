@@ -90,22 +90,40 @@ def extract_edges(models):
 
 
 def validate(edges, known):
-    """Attach a reject_reason to each edge. Null means the edge is valid."""
-    joined = edges.join(known, F.col("parent_id") == F.col("known_id"), "left")
+    """Attach a reject_reason to each edge. Null means the edge is valid.
+
+    Order of checks: malformed, self-reference, child missing from models,
+    parent missing from models. Lookups are case-insensitive.
+    """
+    known_child = known.select(F.col("known_id").alias("child_known"))
+
+    joined = (
+        edges
+        .join(known, F.lower(F.col("parent_id")) == F.col("known_id"), "left")
+        .join(known_child, F.lower(F.col("child_id")) == F.col("child_known"), "left")
+    )
 
     reason = (
         F.when(
-            F.col("parent_id").isNull() | (F.col("parent_id") == ""),
+            F.col("parent_id").isNull() | (F.trim(F.col("parent_id")) == ""),
             F.lit("malformed_tag"),
         )
-        .when(F.col("child_id") == F.col("parent_id"), F.lit("self_reference"))
+        .when(
+            F.lower(F.col("child_id")) == F.lower(F.col("parent_id")),
+            F.lit("self_reference"),
+        )
+        .when(F.col("child_known").isNull(), F.lit("child_not_in_models"))
         .when(
             (F.col("relation_type") != "dataset") & F.col("known_id").isNull(),
             F.lit("parent_not_in_sample"),
         )
     )
 
-    return joined.withColumn("reject_reason", reason).drop("known_id")
+    return (
+        joined
+        .withColumn("reject_reason", reason)
+        .drop("known_id", "child_known")
+    )
 
 
 def split_valid_and_rejects(checked):
@@ -187,16 +205,57 @@ def write_rejects(rejects, run_id):
         )
     return len(rows)
 
+def canonical_map(spark):
+    """One row per lowercased model id, carrying the casing used in silver.models."""
+    return (
+        spark.read.format("delta").load(SILVER_MODELS)
+        .select(
+            F.lower(F.trim("model_id")).alias("lower_id"),
+            F.trim("model_id").alias("canonical_id"),
+        )
+        .dropDuplicates(["lower_id"])
+    )
+
+
+def canonicalize(edges, canon):
+    """Replace child_id and parent_id with the silver.models casing where a match exists.
+
+    Parents of dataset edges are left alone: they point at datasets, not models.
+    Unmatched ids keep their lowercase form and are rejected by validate().
+    """
+    child_map = canon.select(
+        F.col("lower_id").alias("c_lower"),
+        F.col("canonical_id").alias("child_canon"),
+    )
+    parent_map = canon.select(
+        F.col("lower_id").alias("p_lower"),
+        F.col("canonical_id").alias("parent_canon"),
+    )
+
+    return (
+        edges
+        .join(child_map, F.col("child_id") == F.col("c_lower"), "left")
+        .join(parent_map, F.col("parent_id") == F.col("p_lower"), "left")
+        .withColumn("child_id", F.coalesce(F.col("child_canon"), F.col("child_id")))
+        .withColumn(
+            "parent_id",
+            F.when(F.col("relation_type") == "dataset", F.col("parent_id"))
+            .otherwise(F.coalesce(F.col("parent_canon"), F.col("parent_id"))),
+        )
+        .drop("c_lower", "child_canon", "p_lower", "parent_canon")
+    )
 
 def verify(spark):
     edges = spark.read.format("delta").load(SILVER_EDGES)
+    edges = canonicalize(edges, canonical_map(spark))    
     known = known_model_ids(spark)
 
     total = edges.count()
     distinct_keys = edges.select("child_id", "parent_id", "relation_type").distinct().count()
     self_refs = edges.filter(F.col("child_id") == F.col("parent_id")).count()
+
     orphan_children = edges.join(
-        known, F.col("child_id") == F.col("known_id"), "left_anti"
+        known, F.lower(F.col("child_id")) == F.col("known_id"), "left_anti"
     ).count()
 
     print(f"edge rows:                       {total}")
@@ -226,6 +285,7 @@ def main():
     models = read_latest_models(spark)
     known = known_model_ids(spark)
     edges = extract_edges(models)
+    edges = canonicalize(edges, canonical_map(spark))
     checked = validate(edges, known)
     valid, rejects = split_valid_and_rejects(checked)
 

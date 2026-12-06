@@ -8,6 +8,7 @@ Rerunning on the same Bronze data leaves the table unchanged.
 Run from the project root: python -m spark_jobs.silver_models
 """
 
+import argparse
 import os
 
 from delta import DeltaTable, configure_spark_with_delta_pip
@@ -17,6 +18,8 @@ from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
 SILVER_MODELS = os.path.join("data", "silver", "models")
+
+EVENTS_MODELS = os.path.join("data", "consumed", "hf.models.changes.jsonl")
 
 TS_FORMAT = "yyyy-MM-dd'T'HH:mm:ss.SSS'X'"  # e.g. 2026-12-03T11:06:56.000Z
 SIBLINGS_SCHEMA = ArrayType(StructType([StructField("rfilename", StringType())]))
@@ -47,6 +50,40 @@ def read_bronze(spark):
         .select("_payload", "_ingested_at_utc", "_payload_sha256", "_run_id")
     )
 
+
+def read_changed_bronze(spark, events_path=EVENTS_MODELS):
+    """Return only the Bronze rows whose (model id, run id) appears in the event feed."""
+    if not os.path.exists(events_path):
+        raise FileNotFoundError(f"{events_path} missing. Run `make consume` first, or use --full.")
+
+    events = (
+        spark.read.json(events_path)
+        .select(F.col("id").alias("ev_id"), F.col("run_id").alias("ev_run_id"))
+        .distinct()
+        .cache()
+    )
+    event_count = events.count()
+
+    bronze = (
+        spark.read.option("recursiveFileLookup", "true").json(BRONZE_MODELS)
+        .select(
+            F.get_json_object("_payload", "$.id").alias("ev_id"),
+            F.col("_run_id").alias("ev_run_id"),
+            "_payload", "_ingested_at_utc", "_payload_sha256", "_run_id",
+        )
+    )
+
+    matched = bronze.join(events, ["ev_id", "ev_run_id"], "left_semi").cache()
+    matched_count = matched.count()
+
+    # Every event must match a Bronze row. A gap means Silver would silently skip data.
+    if matched_count < event_count:
+        raise RuntimeError(
+            f"{event_count - matched_count} events have no Bronze row. "
+            "Run scripts/reconcile_events.py to find them."
+        )
+
+    return matched.drop("ev_id", "ev_run_id")
 
 def parse_payload(df):
     """Extract typed columns. get_json_object returns text for every type,
@@ -157,10 +194,17 @@ def verify(spark):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--full", action="store_true",
+                        help="Rebuild from all of Bronze instead of the event feed.")
+    args = parser.parse_args()
+    full_rebuild = args.full
+    
     spark = build_spark()
     print("Spark version:", spark.version)
 
-    bronze = read_bronze(spark)
+    # bronze = read_bronze(spark)
+    bronze = read_bronze(spark) if full_rebuild else read_changed_bronze(spark)
     parsed = parse_payload(bronze)
     flagged = add_format_flags(parsed)
     deduped = deduplicate(flagged)

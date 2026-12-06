@@ -30,6 +30,7 @@ STAGING = os.path.join("data", "gold_staging")
 PREVIOUS = os.path.join("data", "gold_previous")
 DAILY_METRICS = "fact_model_daily_metrics"
 
+BLOCKED_EXIT_CODE = 99
 
 FAIL_LINE = re.compile(r"^\[FAIL\]")
 
@@ -113,7 +114,7 @@ def finish(run_id, started, status, stage, failed_checks, detail):
     finished = datetime.now(UTC).isoformat()
     record_run(run_id, started, finished, status, stage, failed_checks, detail)
     print(f"\nGate result: {status} (stage: {stage}, failed checks: {failed_checks})")
-    sys.exit(0 if status == "promoted" else 1)
+    sys.exit(0 if status == "promoted" else BLOCKED_EXIT_CODE)
 
 
 
