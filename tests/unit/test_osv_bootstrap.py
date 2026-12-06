@@ -1,3 +1,16 @@
+# File: tests/unit/test_osv_bootstrap.py
+# Purpose: Unit tests for the OSV bootstrap: one Bronze row per JSON entry, required columns, raw-byte hashing, skipping non-JSON entries, and finding the newest modified time when entries arrive out of order.
+# Contents: build_zip(), read_bronze(), REQUIRED_KEYS, MODIFIED, and five test functions.
+# Depends on: pytest (tmp_path fixture), ingestion.osv_client (osv_bootstrap_from_zip). Writes temporary zip files and Bronze output. No network, no Spark.
+# Used by: make test-unit (python -m pytest tests/unit -q).
+
+"""
+Unit tests for osv_bootstrap_from_zip() in ingestion/osv_client.py.
+
+Each test builds a small zip in a temporary folder, runs the bootstrap on it,
+and reads back the Bronze rows it wrote.
+"""
+
 import gzip
 import hashlib
 import json
@@ -8,26 +21,50 @@ from ingestion import osv_client
 
 
 def build_zip(path, entries):
+    """Write a zip file containing the given entries.
+
+    Args:
+        path: Path of the zip file to create.
+        entries: Dict from entry name to text content.
+
+    Returns:
+        The path, unchanged, so it can be passed straight to the code under test.
+    """
     with zipfile.ZipFile(path, "w") as z:
         for name, data in entries.items():
             z.writestr(name, data)
     return path
 
+
 def read_bronze(bronze_root, layer):
+    """Read every row from the gzip files under one Bronze table.
+
+    Args:
+        bronze_root: Bronze root folder (a pytest tmp_path).
+        layer: Table folder name under the Bronze root.
+
+    Returns:
+        A list of dicts, one per line.
+    """
     rows = []
     for path in (bronze_root / layer).rglob("*.jsonl.gz"):
         with gzip.open(path, "rt", encoding="utf-8") as f:
             rows.extend(json.loads(line) for line in f)
     return rows
 
+
+# Columns every OSV Bronze row must carry.
 REQUIRED_KEYS = {
     "_ingested_at_utc", "_source_url", "_run_id",
     "_source", "_payload", "_payload_sha256",
 }
 
+# Shared modified timestamp used in fixtures that do not test ordering.
 MODIFIED = "2026-11-10T09:00:00Z"
 
+
 def test_one_row_per_json_entry(tmp_path):
+    """Two JSON entries produce two Bronze rows, and the returned count is 2."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
         "PYSEC-2.json": '{"id": "PYSEC-2", "modified": "2026-11-10T09:00:00Z"}',
@@ -43,6 +80,7 @@ def test_one_row_per_json_entry(tmp_path):
 
 
 def test_rows_have_six_required_keys(tmp_path):
+    """Each row has the six required Bronze columns, and _source is osv_zip."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
     })
@@ -57,6 +95,7 @@ def test_rows_have_six_required_keys(tmp_path):
 
 
 def test_hash_matches_raw_bytes(tmp_path):
+    """_payload is the exact file text, and _payload_sha256 is the hash of its UTF-8 bytes."""
     raw = '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z", "summary": "x"}'
     zip_path = build_zip(tmp_path / "all.zip", {"PYSEC-1.json": raw})
 
@@ -70,6 +109,7 @@ def test_hash_matches_raw_bytes(tmp_path):
 
 
 def test_non_json_entries_are_skipped(tmp_path):
+    """Entries that do not end in .json are ignored, and only the advisory is written."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
         "README.txt": "not an advisory",
@@ -83,12 +123,15 @@ def test_non_json_entries_are_skipped(tmp_path):
     assert len(rows) == 1
     assert rows[0]["_payload"] == '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}'
 
+
 def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path):
+    """The returned newest value is the latest modified time, regardless of entry order in the zip."""
     t1 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
     t2 = datetime(2026, 11, 11, 9, 0, tzinfo=UTC)
     t3 = datetime(2026, 11, 12, 9, 0, tzinfo=UTC)
 
     def iso(ts):
+        """Format a datetime with a trailing Z, as the OSV feed does."""
         return ts.isoformat().replace("+00:00", "Z")
 
     zip_path = build_zip(tmp_path / "all.zip", {

@@ -1,9 +1,15 @@
+# File: scripts/checks/spot_check_silver_models.py
+# Purpose: Spot-checks silver.models against raw Bronze payloads. Picks a few random models, compares their Silver columns with values computed from the raw JSON, and checks that gate_type only holds expected values.
+# Contents: Constants (paths, sample size, allowed gate types, extensions), read_bronze_payloads(), expected_from_payload(), build_spark(), check_gate_values(), spot_check(), main().
+# Depends on: delta, pyspark.sql, data/bronze/hf_models, and data/silver/models.
+# Used by: The Makefile target silver-check-models, which is part of silver-check.
+
 """
 Spot-check silver.models against the raw Bronze payloads.
 
 Picks a few models, compares Silver columns with values derived directly
 from the Bronze JSON, and confirms gate_type holds only expected values.
-Run from the project root: python -m scripts.spot_check_silver_models
+Run from the project root: python -m scripts.checks.spot_check_silver_models
 """
 
 import glob
@@ -16,17 +22,31 @@ from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+# Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
+
+# Silver table under test.
 SILVER_MODELS = os.path.join("data", "silver", "models")
+
+# Number of random models compared in full.
 SAMPLE_SIZE = 3
+
+# Gate values the table may hold. None means no gate.
 ALLOWED_GATE_TYPES = {"auto", "manual", None}
+
+# File extensions that mark safetensors and pickle-based weights.
 SAFETENSORS_EXTS = (".safetensors",)
 PICKLE_EXTS = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
 
 
 def read_bronze_payloads():
-    """Return {model_id: parsed payload} for the newest row per model.
-    Newest is judged by lastModified, which matches the Silver rule."""
+    """Read Bronze model records and keep the newest payload per model.
+
+    Newest is judged by lastModified as text, matching the rule the Silver job uses.
+
+    Returns:
+        A dict from model_id to the parsed payload dict.
+    """
     latest = {}
     for path in glob.glob(f"{BRONZE_MODELS}/**/*.jsonl.gz", recursive=True):
         with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -43,7 +63,15 @@ def read_bronze_payloads():
 
 
 def expected_from_payload(p):
-    """Compute the values Silver should hold, directly from raw JSON."""
+    """Compute the values Silver should hold for one model, directly from its raw JSON.
+
+    Args:
+        p: Parsed payload dict for one model.
+
+    Returns:
+        A dict with downloads, likes, is_private, is_gated, gate_type, has_safetensors,
+        and has_pickle_weights.
+    """
     names = [s.get("rfilename", "").lower() for s in (p.get("siblings") or [])]
     gated = p.get("gated")
     return {
@@ -58,6 +86,11 @@ def expected_from_payload(p):
 
 
 def build_spark():
+    """Create a local SparkSession with Delta Lake enabled. Log level is WARN.
+
+    Returns:
+        An active SparkSession.
+    """
     builder = (
         SparkSession.builder
         .appName("spot-check-silver-models")
@@ -72,6 +105,11 @@ def build_spark():
 
 
 def check_gate_values(silver):
+    """Print the gate_type counts, and check for unexpected values and for is_gated disagreeing with gate_type.
+
+    Args:
+        silver: silver.models DataFrame.
+    """
     print("\n=== gate_type values in silver.models ===")
     rows = silver.groupBy("gate_type").count().collect()
     unexpected = []
@@ -80,6 +118,7 @@ def check_gate_values(silver):
         if r["gate_type"] not in ALLOWED_GATE_TYPES:
             unexpected.append(r["gate_type"])
 
+    # is_gated must be true exactly when gate_type is set.
     bad_combo = silver.filter(
         (F.col("is_gated") & F.col("gate_type").isNull()) |
         (~F.col("is_gated") & F.col("gate_type").isNotNull())
@@ -93,6 +132,14 @@ def check_gate_values(silver):
 
 
 def spot_check(silver, bronze):
+    """Compare a random sample of Silver rows with values computed from their raw Bronze payloads.
+
+    Prints each field as ok or DIFF. Random sampling means a different sample on each run.
+
+    Args:
+        silver: silver.models DataFrame.
+        bronze: Dict from read_bronze_payloads().
+    """
     print("\n=== spot check: Silver vs raw Bronze payload ===")
     ids = [r["model_id"] for r in silver.select("model_id").collect()]
     sample = random.sample(ids, min(SAMPLE_SIZE, len(ids)))
@@ -113,7 +160,11 @@ def spot_check(silver, bronze):
 
 
 def main():
-    random.seed(None)  # different sample each run
+    """Run the gate-value check and the spot check against the current Silver table.
+
+    The random seed is left unset, so each run samples different models.
+    """
+    random.seed(None)
     spark = build_spark()
     silver = spark.read.format("delta").load(SILVER_MODELS)
 
