@@ -22,9 +22,9 @@ def make_task(task_id, target, retries=0, timeout_hours=2):
 
 with DAG(
     dag_id="lakehouse_pipeline",
-    description="Ingest a bounded HF sample to Bronze, build Silver, then gate Gold promotion.",
-    start_date=datetime(2026, 1, 1),
-    schedule=None,
+    description="Daily: ensure Kafka, ingest a bounded HF sample, build Silver, gate Gold.",
+    start_date=datetime(2026, 12, 1),
+    schedule="0 2 * * * ",
     catchup=False,
     max_active_runs=1,
     tags=["lakehouse"],
@@ -33,6 +33,8 @@ with DAG(
         "max_repos": Param(50, type="integer", minimum=1),
     },
 ) as dag:
+
+    ensure_kafka = make_task("ensure_kafka", "up", retries=2)
 
     # Bounded HF sample, no OSV. A full catalog run is a separate manual `make ingest`.
     ingest = BashOperator(
@@ -61,4 +63,4 @@ with DAG(
         execution_timeout=timedelta(hours=1),
     )
 
-    ingest >> silver_models >> silver_licenses >> silver_lineage >> silver_check >> gold_gate
+    ensure_kafka >> ingest >> silver_models >> silver_licenses >> silver_lineage >> silver_check >> gold_gate
