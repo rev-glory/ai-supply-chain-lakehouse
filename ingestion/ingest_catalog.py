@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from storage.s3_client import upload_bronze_files
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -173,6 +174,7 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
     rows_in = 0
     rows_out = 0
     model_rows = []
+    bronze_files = []
 
     try:
         # Fetching new models
@@ -194,7 +196,9 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
             file_rows = [build_file_row(run_started_at, run_id, r) for r in results]
 
             part += 1
-            write_jsonl_gz(bronze_repo_files_path(part), file_rows)
+            file_path = bronze_repo_files_path(part)
+            write_jsonl_gz(file_path, file_rows)
+            bronze_files.append(file_path)
 
             status_counts.update(r["status"] for r in file_rows)
             rows_out_files += len(file_rows)
@@ -216,6 +220,22 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
         # Writing model records to Bronze
         if model_rows:
             write_jsonl_gz(bronze_models_path, model_rows)
+            bronze_files.append(bronze_models_path)
+
+        # Upload completed files to S3 before publishing or advancing the watermark.
+        if bronze_files:
+            uploaded_uris = upload_bronze_files(
+                files=bronze_files,
+                bronze_root=bronze_root,
+            )
+            log.info(
+                "Bronze files uploaded to S3",
+                extra={
+                    "run_id": run_id,
+                    "entity": entity.name,
+                    "uploaded_files": len(uploaded_uris),
+                },
+            )
 
         # Saving the latest watermark and exit
         if new_watermark is not None:

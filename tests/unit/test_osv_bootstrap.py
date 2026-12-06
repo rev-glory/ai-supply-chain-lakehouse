@@ -3,8 +3,11 @@ import hashlib
 import json
 import zipfile
 from datetime import UTC, datetime
+import pytest
 
+from pathlib import Path
 from ingestion import osv_client
+from ingestion import state_store
 
 
 def build_zip(path, entries):
@@ -103,3 +106,58 @@ def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path):
 
     assert total == 3
     assert newest == t3
+
+def test_bootstrap_uploads_created_bronze_files(tmp_path, monkeypatch):
+    uploaded = {}
+
+    def record_upload(files, bronze_root, bucket=None):
+        uploaded["files"] = files
+        uploaded["bronze_root"] = bronze_root
+        return [f"s3://test-bucket/{Path(path).name}" for path in files]
+    monkeypatch.setattr(
+        osv_client, "upload_bronze_files", record_upload
+    )
+
+    zip_path = build_zip(
+        tmp_path / "advisories.zip",
+        {
+            "OSV-1.json": b'{"id": "OSV-1", "modified": "2026-11-10T09:00:00Z"}',
+            "OSV-2.json": b'{"id": "OSV-2", "modified": "2026-11-11T09:00:00Z"}',
+        },
+    )
+
+    bronze_root = tmp_path / "bronze"
+
+    total, newest = osv_client.osv_bootstrap_from_zip(
+        zip_path,
+        bronze_root=str(bronze_root),
+    )
+
+    assert total == 2
+    assert uploaded["bronze_root"] == str(bronze_root)
+    assert uploaded["files"]
+    assert all(Path(path).is_file() for path in uploaded["files"])
+    assert all(Path(path).suffix == ".gz" for path in uploaded["files"])
+
+def test_bootstrap_upload_failure_does_not_set_watermark(
+    tmp_path, monkeypatch, env
+):
+    def fail_upload(**kwargs):
+        raise RuntimeError("S3 upload failed")
+
+    monkeypatch.setattr(
+        osv_client, "upload_bronze_files", fail_upload
+    )
+    monkeypatch.setattr(
+        osv_client, "BRONZE_ROOT", str(env / "bronze")
+    )
+
+    zip_path = build_zip(
+        tmp_path / "advisories.zip",
+        {"OSV-1.json": b'{"id": "OSV-1", "modified": "2026-11-10T09:00:00Z"}'},
+    )
+
+    with pytest.raises(RuntimeError, match="S3 upload failed"):
+        osv_client.bootstrap_and_set_watermark(str(zip_path))
+
+    assert state_store.get_watermark("osv_pypi_advisories") is None

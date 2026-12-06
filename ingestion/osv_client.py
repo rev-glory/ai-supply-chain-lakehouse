@@ -13,6 +13,7 @@ from config.settings import BRONZE_ROOT, OSV_FETCH_CONCURRENCY
 from ingestion.kafka_producer import OSV_TOPIC, publish_records
 from ingestion.state_store import finish_run, get_watermark, set_watermark, start_run
 from ingestion.timeutil import parse_ts
+from storage.s3_client import upload_bronze_files
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
 
     part_rows , part_no, total = [] , 1, 0
     newest = None
+    bronze_files = []
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             if info.is_dir() or not info.filename.endswith(".json"):
@@ -67,13 +69,31 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
                 newest = modified
             part_rows.append(_build_row(run_started_at, run_id, info.filename, raw))
             if len(part_rows) == PART_SIZE:
-                write_jsonl_gz(os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz"), part_rows)
+                file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
+                write_jsonl_gz(file_path, part_rows)
+                bronze_files.append(file_path)
                 total += len(part_rows)
                 part_rows, part_no = [], part_no + 1
 
     if part_rows:
-        write_jsonl_gz(os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz"), part_rows)
+        file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
+        write_jsonl_gz(file_path, part_rows)
+        bronze_files.append(file_path)
+
         total += len(part_rows)
+
+    if bronze_files:
+        uploaded_uris = upload_bronze_files(
+            files=bronze_files,
+            bronze_root=bronze_root,
+        )
+        log.info(
+            "OSV bootstrap Bronze files uploaded to S3",
+            extra={
+                "run_id": run_id,
+                "uploaded_files": len(uploaded_uris),
+            },
+        )
 
     return (total, newest)
 
@@ -186,6 +206,7 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
     previous_watermark = get_watermark(WATERMARK_KEY)
     start_run(run_id, WATERMARK_KEY)
     rows_in = rows_out = 0
+    bronze_files = []
 
     try:
         csv_response = session.get(CSV_URL, stream=True, timeout=60)
@@ -224,10 +245,25 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
         log.info("osv fetch summary", extra={
             "run_id": run_id, "fetched": len(rows), "workers": OSV_FETCH_CONCURRENCY,
         })
-
         if rows:
-            write_jsonl_gz(os.path.join(out_dir, "part-0001.jsonl.gz"), rows)
+            file_path = os.path.join(out_dir, "part-0001.jsonl.gz")
+            write_jsonl_gz(file_path, rows)
+            bronze_files.append(file_path)
         rows_out = len(rows)
+
+        # Upload completed Bronze files before publishing or advancing the watermark.
+        if bronze_files:
+            uploaded_uris = upload_bronze_files(
+                files=bronze_files,
+                bronze_root=bronze_root,
+            )
+            log.info(
+                "OSV Bronze files uploaded to S3",
+                extra={
+                    "run_id": run_id,
+                    "uploaded_files": len(uploaded_uris),
+                },
+            )
 
         if newest is not None:
             if producer is not None and changed:
