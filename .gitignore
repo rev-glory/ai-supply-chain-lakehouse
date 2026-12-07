@@ -187,9 +187,12 @@ docker-data/
 # =====================================================
 airflow.db
 airflow.cfg
+airflow.env
 airflow-webserver.pid
 airflow-scheduler.pid
 __pycache__/
+.airflow/
+.airflow-venv/
 
 # =====================================================
 # DBT / DATA ENGINEERING
@@ -241,4 +244,4 @@ pdm.lock
 
 
 
-!licence_mapping.csv
+!license_mapping.csv

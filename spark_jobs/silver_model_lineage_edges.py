@@ -1,3 +1,9 @@
+# File: spark_jobs/silver_model_lineage_edges.py
+# Purpose: Builds the Silver model_lineage_edges table from the newest Bronze payload per model. Extracts base_model and dataset tags as edges, validates them, and records rejects.
+# Contents: Constants (paths, regex patterns), known_model_ids(), extract_edges(), canonical_map(), canonicalize(), validate(), split_valid_and_rejects(), write_merge(), write_rejects(), verify(), main().
+# Depends on: delta (DeltaTable), pyspark.sql.functions, config.settings (STATE_DB_PATH), spark_jobs.silver_model_licenses (build_spark, read_latest_models), and data/silver/models.
+# Used by: The Makefile target silver-lineage, the Airflow DAG, scripts/checks/check_silver_model_lineage_edges.py, and gold_tables.py (which reads its output).
+
 """
 Silver: model_lineage_edges.
 
@@ -33,17 +39,34 @@ from pyspark.sql import functions as F
 from config.settings import STATE_DB_PATH
 from spark_jobs.silver_model_licenses import build_spark, read_latest_models
 
+# Silver models table. Source of valid model IDs and their casing.
 SILVER_MODELS = os.path.join("data", "silver", "models")
+
+# Output Delta table for this module.
 SILVER_EDGES = os.path.join("data", "silver", "model_lineage_edges")
+
+# Value written to rejected_records.source_table.
 SOURCE_TABLE = "silver.model_lineage_edges"
 
+# Matches a base_model tag that has a relation prefix, and captures the relation.
 RELATION_PATTERN = r"^base_model:(finetune|quantized|adapter|merge):"
+
+# Matches the whole prefix of a base_model tag, with or without a relation.
 BASE_PREFIX_PATTERN = r"^base_model:(?:(?:finetune|quantized|adapter|merge):)?"
+
+# Matches the dataset prefix.
 DATASET_PREFIX_PATTERN = r"^dataset:"
 
 
 def known_model_ids(spark):
-    """Lowercased model ids from silver.models, used for the orphan check."""
+    """Return the set of model IDs in silver.models, lowercased and trimmed.
+
+    Args:
+        spark: Active SparkSession.
+
+    Returns:
+        A DataFrame with one column, known_id.
+    """
     return (
         spark.read.format("delta").load(SILVER_MODELS)
         .select(F.lower(F.trim("model_id")).alias("known_id"))
@@ -52,12 +75,22 @@ def known_model_ids(spark):
 
 
 def extract_edges(models):
-    """Explode tags into one row per lineage or dataset tag, then split each
-    tag into child, parent, and relation type."""
+    """Turn each lineage or dataset tag into one edge row.
+
+    Explodes the tags array, then splits each tag into child, parent, and relation type.
+
+    Args:
+        models: Output of read_latest_models(): one row per model with a tags array.
+
+    Returns:
+        A DataFrame with child_id, parent_id, relation_type, raw_tag, and last_modified.
+        IDs are lowercased. Tags that are neither base_model nor dataset are dropped.
+    """
     tag = F.col("tag")
     is_base = tag.startswith("base_model:")
     is_dataset = tag.startswith("dataset:")
 
+    # A base_model tag with a relation keeps it. Without one, the relation is "base".
     relation = (
         F.when(
             is_base & (F.regexp_extract(tag, RELATION_PATTERN, 1) != ""),
@@ -67,6 +100,7 @@ def extract_edges(models):
         .when(is_dataset, F.lit("dataset"))
     )
 
+    # The parent is the tag with its prefix removed.
     parent_raw = (
         F.when(is_base, F.regexp_replace(tag, BASE_PREFIX_PATTERN, ""))
         .when(is_dataset, F.regexp_replace(tag, DATASET_PREFIX_PATTERN, ""))
@@ -89,11 +123,74 @@ def extract_edges(models):
     )
 
 
-def validate(edges, known):
-    """Attach a reject_reason to each edge. Null means the edge is valid.
+def canonical_map(spark):
+    """Map each lowercased model ID to the casing used in silver.models.
 
-    Order of checks: malformed, self-reference, child missing from models,
-    parent missing from models. Lookups are case-insensitive.
+    Args:
+        spark: Active SparkSession.
+
+    Returns:
+        A DataFrame with lower_id and canonical_id, one row per lower_id.
+    """
+    return (
+        spark.read.format("delta").load(SILVER_MODELS)
+        .select(
+            F.lower(F.trim("model_id")).alias("lower_id"),
+            F.trim("model_id").alias("canonical_id"),
+        )
+        .dropDuplicates(["lower_id"])
+    )
+
+
+def canonicalize(edges, canon):
+    """Replace child_id and parent_id with the silver.models casing where a match exists.
+
+    Parents of dataset edges are left alone: they point at datasets, not models.
+    Unmatched IDs keep their lowercase form, and validate() rejects them.
+
+    Args:
+        edges: Output of extract_edges().
+        canon: Output of canonical_map().
+
+    Returns:
+        The edges DataFrame with canonical casing applied where possible.
+    """
+    child_map = canon.select(
+        F.col("lower_id").alias("c_lower"),
+        F.col("canonical_id").alias("child_canon"),
+    )
+    parent_map = canon.select(
+        F.col("lower_id").alias("p_lower"),
+        F.col("canonical_id").alias("parent_canon"),
+    )
+
+    return (
+        edges
+        .join(child_map, F.col("child_id") == F.col("c_lower"), "left")
+        .join(parent_map, F.col("parent_id") == F.col("p_lower"), "left")
+        .withColumn("child_id", F.coalesce(F.col("child_canon"), F.col("child_id")))
+        .withColumn(
+            "parent_id",
+            F.when(F.col("relation_type") == "dataset", F.col("parent_id"))
+            .otherwise(F.coalesce(F.col("parent_canon"), F.col("parent_id"))),
+        )
+        .drop("c_lower", "child_canon", "p_lower", "parent_canon")
+    )
+
+
+def validate(edges, known):
+    """Attach a reject_reason to each edge. A null reason means the edge is valid.
+
+    Checks run in this order, and the first failure wins:
+        malformed_tag, self_reference, child_not_in_models, parent_not_in_sample.
+    Dataset parents are not checked against models. Lookups are case-insensitive.
+
+    Args:
+        edges: Output of canonicalize().
+        known: Output of known_model_ids().
+
+    Returns:
+        The edges DataFrame with a reject_reason column added.
     """
     known_child = known.select(F.col("known_id").alias("child_known"))
 
@@ -127,6 +224,15 @@ def validate(edges, known):
 
 
 def split_valid_and_rejects(checked):
+    """Separate valid edges from rejected ones, and remove duplicates within each.
+
+    Args:
+        checked: Output of validate().
+
+    Returns:
+        A tuple (valid, rejects). valid has child_id, parent_id, relation_type, and
+        last_modified. rejects has child_id, raw_tag, and reject_reason.
+    """
     valid = (
         checked
         .filter(F.col("reject_reason").isNull())
@@ -144,8 +250,15 @@ def split_valid_and_rejects(checked):
 
 
 def write_merge(spark, df):
-    """MERGE on the full edge key. Rows absent from the current valid set are
-    deleted, so removed tags disappear from Silver."""
+    """Write the valid edges to the Silver table, merging on the full edge key.
+
+    Updates matching rows, inserts new ones, and deletes any row that is no longer in the
+    valid set, so removed tags disappear from Silver.
+
+    Args:
+        spark: Active SparkSession.
+        df: Output of split_valid_and_rejects(), valid part.
+    """
     if DeltaTable.isDeltaTable(spark, SILVER_EDGES):
         (
             DeltaTable.forPath(spark, SILVER_EDGES).alias("t")
@@ -165,7 +278,15 @@ def write_merge(spark, df):
 
 
 def write_rejects(rejects, run_id):
-    """Replace this table's previous rejects with the current run's rejects."""
+    """Replace this table's rows in rejected_records with the current run's rejects.
+
+    Args:
+        rejects: Output of split_valid_and_rejects(), rejects part.
+        run_id: Run identifier written to each reject row.
+
+    Returns:
+        The number of reject rows written.
+    """
     rows = rejects.collect()
     os.makedirs(os.path.dirname(STATE_DB_PATH), exist_ok=True)
     now = datetime.now(UTC).isoformat()
@@ -205,49 +326,15 @@ def write_rejects(rejects, run_id):
         )
     return len(rows)
 
-def canonical_map(spark):
-    """One row per lowercased model id, carrying the casing used in silver.models."""
-    return (
-        spark.read.format("delta").load(SILVER_MODELS)
-        .select(
-            F.lower(F.trim("model_id")).alias("lower_id"),
-            F.trim("model_id").alias("canonical_id"),
-        )
-        .dropDuplicates(["lower_id"])
-    )
-
-
-def canonicalize(edges, canon):
-    """Replace child_id and parent_id with the silver.models casing where a match exists.
-
-    Parents of dataset edges are left alone: they point at datasets, not models.
-    Unmatched ids keep their lowercase form and are rejected by validate().
-    """
-    child_map = canon.select(
-        F.col("lower_id").alias("c_lower"),
-        F.col("canonical_id").alias("child_canon"),
-    )
-    parent_map = canon.select(
-        F.col("lower_id").alias("p_lower"),
-        F.col("canonical_id").alias("parent_canon"),
-    )
-
-    return (
-        edges
-        .join(child_map, F.col("child_id") == F.col("c_lower"), "left")
-        .join(parent_map, F.col("parent_id") == F.col("p_lower"), "left")
-        .withColumn("child_id", F.coalesce(F.col("child_canon"), F.col("child_id")))
-        .withColumn(
-            "parent_id",
-            F.when(F.col("relation_type") == "dataset", F.col("parent_id"))
-            .otherwise(F.coalesce(F.col("parent_canon"), F.col("parent_id"))),
-        )
-        .drop("c_lower", "child_canon", "p_lower", "parent_canon")
-    )
 
 def verify(spark):
+    """Print counts, duplicate and self-reference checks, and breakdowns for the Silver edges table.
+
+    Args:
+        spark: Active SparkSession.
+    """
     edges = spark.read.format("delta").load(SILVER_EDGES)
-    edges = canonicalize(edges, canonical_map(spark))    
+    edges = canonicalize(edges, canonical_map(spark))
     known = known_model_ids(spark)
 
     total = edges.count()
@@ -277,6 +364,10 @@ def verify(spark):
 
 
 def main():
+    """Run the full edge build: read models, extract, canonicalize, validate, write, record rejects, verify.
+
+    The run_id is a timestamp for this invocation. It is written to rejected_records.
+    """
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
     spark = build_spark()

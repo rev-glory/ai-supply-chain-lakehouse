@@ -1,3 +1,9 @@
+# File: scripts/checks/reconcile_events.py
+# Purpose: Compares consumed Kafka model events with Bronze model rows, run by run, in both directions. Exits non-zero if any run has a mismatch.
+# Contents: BRONZE_MODELS and EVENTS_PATH paths, bronze_by_run(), events_by_run(), main().
+# Depends on: Python standard library (glob, gzip, json, os, sys, collections). Reads data/bronze/hf_models and data/consumed/hf.models.changes.jsonl.
+# Used by: The Makefile target reconcile (python -m scripts.checks.reconcile_events). Also referenced in the error message of silver_models.read_changed_bronze().
+
 """
 Reconcile consumed Kafka events against Bronze, per run_id, in both directions.
 
@@ -12,11 +18,22 @@ import os
 import sys
 from collections import defaultdict
 
+# Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
+
+# Consumed event file for model changes.
 EVENTS_PATH = os.path.join("data", "consumed", "hf.models.changes.jsonl")
 
+
 def bronze_by_run(root):
-    """Return {run_id: set of model ids} from Bronze hf_models."""
+    """Group Bronze model IDs by the run that wrote them.
+
+    Args:
+        root: Bronze folder for hf_models, searched recursively.
+
+    Returns:
+        A dict from run_id to the set of model IDs in that run.
+    """
     out = defaultdict(set)
     for path in glob.glob(f"{root}/**/*.jsonl.gz", recursive=True):
         with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -28,7 +45,15 @@ def bronze_by_run(root):
 
 
 def events_by_run(path):
-    """Return {run_id: set of model ids} from consumed events. Duplicates collapse in the set."""
+    """Group consumed event IDs by run.
+
+    Args:
+        path: Path to the consumed event file (JSON Lines).
+
+    Returns:
+        A dict from run_id to the set of model IDs in that run. Repeated events for the
+        same model collapse into one entry.
+    """
     out = defaultdict(set)
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -38,6 +63,11 @@ def events_by_run(path):
 
 
 def main():
+    """Compare Bronze and events for every run, print one line per run, and exit.
+
+    Prints up to five example IDs for each side of a mismatch. Exits with status 1 if the
+    event file is missing or any run has a mismatch, and 0 otherwise.
+    """
     if not os.path.exists(EVENTS_PATH):
         print(f"FAIL: {EVENTS_PATH} not found. Run `make consume` first.")
         sys.exit(1)
@@ -65,4 +95,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

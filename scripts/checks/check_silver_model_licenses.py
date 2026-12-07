@@ -1,8 +1,14 @@
+# File: scripts/checks/check_silver_model_licenses.py
+# Purpose: Checks silver.model_licenses against Bronze, the license mapping CSV, and the rejected_records table. Prints PASS or FAIL per check and exits non-zero on failure.
+# Contents: Path constants, record(), build_spark(), load_mapping(), newest_bronze_tags(), expected_license(), one check_* function per rule, main().
+# Depends on: delta, pyspark.sql, config.settings (STATE_DB_PATH), config/license_mapping.csv, data/bronze/hf_models, data/silver/model_licenses and data/silver/models, and the rejected_records table in the state database.
+# Used by: The Makefile target silver-check-licenses, which is part of silver-check.
+
 """
 Checks silver.model_licenses against Bronze, the mapping CSV, and the
 rejected_records table. Prints PASS/FAIL per check and exits non-zero on failure.
 
-Run from the project root: python -m scripts.check_silver_model_licenses
+Run from the project root: python -m scripts.checks.check_silver_model_licenses
 """
 
 import csv
@@ -19,23 +25,47 @@ from pyspark.sql import functions as F
 
 from config.settings import STATE_DB_PATH
 
+# Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
+
+# Silver table under test.
 SILVER_LICENSES = os.path.join("data", "silver", "model_licenses")
+
+# Silver models table, used for the row-count comparison.
 SILVER_MODELS = os.path.join("data", "silver", "models")
-LICENSE_MAPPING = os.path.join("config", "licence_mapping.csv")
+
+# License mapping file. Note: the file on disk is licence_mapping.csv. See the notes below.
+LICENSE_MAPPING = os.path.join("config", "license_mapping.csv")
+
+# Value of rejected_records.source_table for this table.
 SOURCE_TABLE = "silver.model_licenses"
+
+# Every policy bucket the table may contain.
 VALID_BUCKETS = {"permissive", "copyleft", "non_commercial", "custom_restricted", "unlicensed", "unknown"}
 
+# One boolean per check run. False means that check failed.
 results = []
 
 
 def record(name, ok, detail=""):
+    """Print the result of one check and store it in results.
+
+    Args:
+        name: Description of the check.
+        ok: True if the check passed.
+        detail: Optional text shown in parentheses after the name.
+    """
     results.append(ok)
     flag = "PASS" if ok else "FAIL"
     print(f"[{flag}] {name}" + (f"  ({detail})" if detail else ""))
 
 
 def build_spark():
+    """Create a local SparkSession with Delta Lake enabled. Log level is ERROR.
+
+    Returns:
+        An active SparkSession.
+    """
     builder = (
         SparkSession.builder
         .appName("check-silver-model-licenses")
@@ -50,13 +80,25 @@ def build_spark():
 
 
 def load_mapping():
+    """Read the license mapping CSV into a plain dict.
+
+    Returns:
+        A dict from lowercased license key to policy bucket.
+    """
     with open(LICENSE_MAPPING, newline="", encoding="utf-8") as f:
         return {r["license"].strip().lower(): r["policy_bucket"].strip()
                 for r in csv.DictReader(f)}
 
 
 def newest_bronze_tags():
-    """model_id -> list of tags from the newest Bronze payload (lastModified rule)."""
+    """Read Bronze model records and keep the newest payload per model, using the same rule as the job.
+
+    Note: this compares lastModified as text, not as a timestamp. That is the same
+    result for ISO strings with a consistent format.
+
+    Returns:
+        A dict from model_id to the list of tags in its newest payload.
+    """
     latest = {}
     for path in glob.glob(f"{BRONZE_MODELS}/**/*.jsonl.gz", recursive=True):
         with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -72,7 +114,16 @@ def newest_bronze_tags():
 
 
 def expected_license(tags):
-    """Same rule as the job: first license: tag, lowercased, prefix removed."""
+    """Return the license key the job should produce for a list of tags.
+
+    Uses the first license: tag, lowercased, with the prefix removed.
+
+    Args:
+        tags: List of tag strings from one model.
+
+    Returns:
+        The license key, or None if there is no license tag or the value is empty.
+    """
     for t in tags:
         if t.startswith("license:"):
             key = t[len("license:"):].strip().lower()
@@ -81,6 +132,12 @@ def expected_license(tags):
 
 
 def check_coverage_and_uniqueness(silver, models_count):
+    """Check for duplicate model IDs, and that the row count matches silver.models.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+        models_count: Row count of silver.models.
+    """
     total = silver.count()
     distinct = silver.select("model_id").distinct().count()
     record("no duplicate model_id", total == distinct, f"{total} rows, {distinct} distinct")
@@ -89,12 +146,23 @@ def check_coverage_and_uniqueness(silver, models_count):
 
 
 def check_buckets_valid(silver):
+    """Check that every policy_bucket is in VALID_BUCKETS.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+    """
     buckets = {r["policy_bucket"] for r in silver.select("policy_bucket").distinct().collect()}
     bad = buckets - VALID_BUCKETS
     record("only allowed policy buckets", not bad, f"unexpected: {sorted(bad)}" if bad else "")
 
 
 def check_mapped_rows_match_csv(silver, mapping):
+    """Check that each mapped row's bucket equals the bucket in the CSV.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+        mapping: Dict from load_mapping().
+    """
     mapped = silver.filter(F.col("mapping_status") == "mapped").select("license_key", "policy_bucket").distinct().collect()
     wrong = [r for r in mapped if mapping.get(r["license_key"]) != r["policy_bucket"]]
     record("mapped rows agree with license_mapping.csv", not wrong,
@@ -102,13 +170,27 @@ def check_mapped_rows_match_csv(silver, mapping):
 
 
 def check_unmapped_are_unknown(silver):
+    """Check that every row not marked mapped has the bucket 'unknown'.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+    """
     bad = silver.filter(F.col("mapping_status") != "mapped").filter(F.col("policy_bucket") != "unknown").count()
     record("every non-mapped row is bucket 'unknown'", bad == 0, f"{bad} exceptions")
 
 
 def check_mapping_status_consistent(silver, mapping):
-    """A row marked 'mapped' must have a key in the CSV; 'missing' must have no key;
-    'unmapped' must have a key that is not in the CSV."""
+    """Check that mapping_status agrees with whether the key is in the CSV.
+
+    Expected pairs:
+        missing: key is null, and not in the CSV.
+        unmapped: key is set, and not in the CSV.
+        mapped: key is set, and in the CSV.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+        mapping: Dict from load_mapping().
+    """
     rows = silver.select("license_key", "mapping_status").distinct().collect()
     problems = []
     for r in rows:
@@ -121,7 +203,12 @@ def check_mapping_status_consistent(silver, mapping):
 
 
 def check_against_bronze(silver, bronze_tags):
-    """Recompute each model's license key from raw Bronze tags and compare."""
+    """Recompute each model's license key from its raw Bronze tags and compare with Silver.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+        bronze_tags: Dict from newest_bronze_tags().
+    """
     silver_rows = {r["model_id"]: r["license_key"] for r in silver.select("model_id", "license_key").collect()}
     mismatches = []
     for mid, key in silver_rows.items():
@@ -133,6 +220,11 @@ def check_against_bronze(silver, bronze_tags):
 
 
 def check_reject_store(silver):
+    """Check that rejected_records holds exactly the non-mapped models, with allowed reasons.
+
+    Args:
+        silver: silver.model_licenses DataFrame.
+    """
     with sqlite3.connect(STATE_DB_PATH) as conn:
         rows = conn.execute(
             "SELECT source_key, reason FROM rejected_records WHERE source_table = ?",
@@ -158,6 +250,10 @@ def check_reject_store(silver):
 
 
 def main():
+    """Run every check against the current Silver table, print the totals, and exit.
+
+    Exits with status 1 if any check failed, and 0 otherwise.
+    """
     spark = build_spark()
     silver = spark.read.format("delta").load(SILVER_LICENSES)
     models_count = spark.read.format("delta").load(SILVER_MODELS).count()

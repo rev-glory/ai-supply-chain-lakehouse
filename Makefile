@@ -1,10 +1,17 @@
+# File: Makefile
+# Purpose: Single entry point for every project command: setup, ingestion, Kafka, Silver, Gold, tests, and cleanup.
+# Contents: help, Kafka container targets, ingestion targets, Kafka consume and reconcile, Silver build and checks, Gold build and gate, test and lint, pipeline, cleanup.
+# Depends on: .env (optional), Docker (for the kafka container), and the Python modules in ingestion/, spark_jobs/, and scripts/.
+# Used by: Developers on the command line. The Airflow DAG in dags/ calls some of the same modules directly.
+
 -include .env
 export
 
-# Sampling defaults: keep local runs small. Override with SAMPLE_PAGES=... make ingest-sample
+# Sampling defaults. Keep local runs small. Override with: SAMPLE_PAGES=... make ingest-sample
 SAMPLE_PAGES ?= 3
 SAMPLE_REPOS ?= 5
 
+# Targets that do not create a file with the same name.
 .PHONY: help up down topics ingest-sample ingest test-unit test-spark lint check \
         consume consume-replay reconcile \
         silver silver-models silver-models-events silver-models-full \
@@ -13,6 +20,7 @@ SAMPLE_REPOS ?= 5
         gold gold-check gold-gate gold-gate-demo \
         pipeline clean clean-silver clean-gold
 
+# Print the list of available targets.
 help:
 	@echo "Setup and ingestion:"
 	@echo "  up                    Start (or create) the Kafka container and wait for health"
@@ -50,6 +58,8 @@ help:
 	@echo "  clean-silver          Remove Silver Delta tables (Bronze and state are kept)"
 	@echo "  clean-gold            Remove Gold tables and reports (Silver, Bronze and state are kept)"
 
+# Start the kafka container if it exists, otherwise create it with compose.
+# Then poll its health check for up to 60 seconds.
 up:
 	@if [ -n "$$(docker ps -aq -f name=^kafka$$)" ]; then \
 		echo "Existing kafka container found. Starting it."; \
@@ -68,10 +78,13 @@ up:
 	docker compose logs --tail 50 kafka; \
 	exit 1
 
+# Stop the compose stack and the kafka container. Errors from compose are ignored.
 down:
 	-docker compose down
 	@if [ -n "$$(docker ps -q -f name=^kafka$$)" ]; then docker stop kafka >/dev/null && echo "Stopped kafka container."; fi
 
+# Create the four topics. --if-not-exists makes this safe to rerun.
+# Retention: 604800000 ms is 7 days; 2592000000 ms is 30 days (for the DLQ).
 topics:
 	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic hf.models.changes --partitions 6 --replication-factor 1 --config retention.ms=604800000
 	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic hf.datasets.changes --partitions 6 --replication-factor 1 --config retention.ms=604800000
@@ -86,6 +99,7 @@ ingest-sample:
 ingest:
 	python -m ingestion.ingest_catalog
 
+# Unit tests. Pure Python, no Spark, no network.
 test-unit:
 	python -m pytest tests/unit -q
 
@@ -93,9 +107,11 @@ test-unit:
 test-spark:
 	python -m pytest tests/spark -q
 
+# Lint the project source with ruff.
 lint:
 	ruff check ingestion config scripts spark_jobs tests
 
+# Default quality gate for local development: lint and unit tests.
 check: lint test-unit
 
 # ---- Kafka ----
@@ -104,15 +120,17 @@ check: lint test-unit
 consume:
 	python -m ingestion.kafka_consumer
 
-# Fresh group each run: reads every retained event from the beginning.
+# Fresh group each run (timestamp in the name): reads every retained event from the beginning.
 consume-replay:
 	python -m ingestion.kafka_consumer --from-beginning --idle-timeout 60 --group replay-$$(date +%s)
 
+# Compare consumed events with Bronze, run by run.
 reconcile:
-	python -m scripts.reconcile_events
+	python -m scripts.checks.reconcile_events
 
 # ---- Silver layer (Spark + Delta). Order matters: lineage reads silver.models. ----
 
+# Build all Silver tables in dependency order: models first, then licenses, then lineage.
 silver: silver-models silver-licenses silver-lineage
 
 # Used by the DAG. Always rebuilds from all of Bronze, so every Silver table agrees on scope.
@@ -124,50 +142,58 @@ silver-models:
 silver-models-events:
 	python -m spark_jobs.silver_models
 
+# Same as silver-models. Kept as an explicit name for a full rebuild.
 silver-models-full:
 	python -m spark_jobs.silver_models --full
 
+# Build silver.model_licenses.
 silver-licenses:
 	python -m spark_jobs.silver_model_licenses
 
+# Build silver.model_lineage_edges.
 silver-lineage:
 	python -m spark_jobs.silver_model_lineage_edges
 
 # Checks run after the builds. Each exits non-zero on any FAIL, which stops make.
 silver-check: silver-check-models silver-check-licenses silver-check-lineage
 
+# Re-derive a sample of silver.models rows from Bronze and compare.
 silver-check-models:
-	python -m scripts.spot_check_silver_models
+	python -m scripts.checks.spot_check_silver_models
 
+# Check license mapping agreement for silver.model_licenses.
 silver-check-licenses:
-	python -m scripts.check_silver_model_licenses
+	python -m scripts.checks.check_silver_model_licenses
 
+# Recompute lineage edges independently and compare with silver.model_lineage_edges.
 silver-check-lineage:
-	python -m scripts.check_silver_model_lineage_edges
+	python -m scripts.checks.check_silver_model_lineage_edges
 
-# ---- Gold layer (Spark + Delta). Reads Silver and config/license_mapping.csv. ----
+# ---- Gold layer (Spark + Delta). Reads Silver and config/licence_mapping.csv. ----
 
 # Direct build: writes straight to data/gold with no checks. Development use only.
 gold:
 	python -m spark_jobs.gold_tables
 
+# Run the Gold checks against the published tables.
 gold-check:
-	python -m scripts.check_gold
+	python -m scripts.checks.check_gold
 
 # Build into staging, check, and promote only if every check passes.
 gold-gate:
-	python -m scripts.gold_gate
+	python -m scripts.gates.gold_gate
 
 # Demo: same gate, but breaks one staging row first. Expected result: blocked,
 # with the published Gold tables unchanged.
 gold-gate-demo:
-	GOLD_GATE_BREAK=1 python -m scripts.gold_gate
+	GOLD_GATE_BREAK=1 python -m scripts.gates.gold_gate
 
 # ---- Pipeline and cleanup ----
 
 # Silver, then the gated Gold build. Use this for a full rebuild from Bronze.
 pipeline: silver gold-gate
 
+# Remove temporary and cache folders. Does not touch data/bronze, data/silver, or data/gold.
 clean:
 	rm -rf data/temp .pytest_cache .ruff_cache
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +

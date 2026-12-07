@@ -1,7 +1,7 @@
-requests
-confluent-kafka
-pyspark==3.5.3 
-delta-spark==3.3.0
 apache-airflow==2.10.4
 boto3
 python-dotenv
+requests==2.32.3
+confluent-kafka==2.6.1
+pyspark==3.5.3
+delta-spark==3.3.0
