@@ -245,3 +245,7 @@ pdm.lock
 
 
 !license_mapping.csv
+
+# Local object store data and credentials
+data/seaweedfs/
+.env

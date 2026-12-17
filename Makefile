@@ -58,30 +58,16 @@ help:
 	@echo "  clean-silver          Remove Silver Delta tables (Bronze and state are kept)"
 	@echo "  clean-gold            Remove Gold tables and reports (Silver, Bronze and state are kept)"
 
-# Start the kafka container if it exists, otherwise create it with compose.
-# Then poll its health check for up to 60 seconds.
 up:
-	@if [ -n "$$(docker ps -aq -f name=^kafka$$)" ]; then \
-		echo "Existing kafka container found. Starting it."; \
-		docker start kafka >/dev/null; \
-	else \
-		echo "No kafka container found. Creating it with compose."; \
-		docker compose up -d; \
-	fi
-	@echo "Waiting for Kafka health check..."
-	@for i in $$(seq 1 30); do \
-		status=$$(docker inspect -f '{{.State.Health.Status}}' kafka 2>/dev/null); \
-		if [ "$$status" = "healthy" ]; then echo "Kafka is healthy."; exit 0; fi; \
-		sleep 2; \
-	done; \
-	echo "Kafka did not become healthy. Recent logs:"; \
-	docker compose logs --tail 50 kafka; \
-	exit 1
+	docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --wait --wait-timeout 120
+	@echo "Kafka and SeaweedFS are running."
 
-# Stop the compose stack and the kafka container. Errors from compose are ignored.
 down:
-	-docker compose down
-	@if [ -n "$$(docker ps -q -f name=^kafka$$)" ]; then docker stop kafka >/dev/null && echo "Stopped kafka container."; fi
+	-docker compose -f docker-compose.yml -f docker-compose.s3.yml down
+
+# Create the bucket in MinIO. Safe to rerun.
+bootstrap:
+	python -m scripts.bootstrap_storage
 
 # Create the four topics. --if-not-exists makes this safe to rerun.
 # Retention: 604800000 ms is 7 days; 2592000000 ms is 30 days (for the DLQ).

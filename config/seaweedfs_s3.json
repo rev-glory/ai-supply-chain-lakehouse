@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "lakehouse",
+      "credentials": [
+        {
+          "accessKey": "lakehouse-access-key",
+          "secretKey": "lakehouse-secret-key"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+# File: docker-compose.s3.yml
+# Purpose: SeaweedFS object store with the S3 API, used for Bronze, Silver, and Gold.
+# Used by: make up and make down (merged with docker-compose.yml). S3 endpoint: http://127.0.0.1:8333
+
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: seaweedfs
+    command: >
+      mini
+      -dir=/data
+      -s3.config=/etc/seaweedfs/s3.json
+      -s3.region=us-east-1
+      -bucket=lakehouse
+    ports:
+      - "8333:8333"
+      - "8888:8888"
+    volumes:
+      - ./data/seaweedfs:/data
+      - ./config/seaweedfs_s3.json:/etc/seaweedfs/s3.json:ro
+    restart: unless-stopped
