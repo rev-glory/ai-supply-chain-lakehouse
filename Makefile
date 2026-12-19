@@ -10,6 +10,7 @@ export
 # Sampling defaults. Keep local runs small. Override with: SAMPLE_PAGES=... make ingest-sample
 SAMPLE_PAGES ?= 3
 SAMPLE_REPOS ?= 5
+SAMPLE_LINEAGE_BUDGET ?= 300
 
 # Targets that do not create a file with the same name.
 .PHONY: help up down topics ingest-sample ingest test-unit test-spark lint check \
@@ -57,8 +58,13 @@ help:
 	@echo "  clean                 Remove temp and cache folders"
 	@echo "  clean-silver          Remove Silver Delta tables (Bronze and state are kept)"
 	@echo "  clean-gold            Remove Gold tables and reports (Silver, Bronze and state are kept)"
+	@echo "  bootstrap-osv         One-time OSV all.zip load (publishes events, then sets the watermark)"
+	@echo "  bootstrap-osv-force   Run the OSV bootstrap again"
 
-up:
+dirs:
+	mkdir -p data/state data/bronze data/silver data/temp data/consumed
+
+up: dirs
 	docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --wait --wait-timeout 120
 	@echo "Kafka and SeaweedFS are running."
 
@@ -68,6 +74,13 @@ down:
 # Create the bucket in MinIO. Safe to rerun.
 bootstrap:
 	python -m scripts.bootstrap_storage
+
+# One-time OSV bootstrap. Requires Kafka to be running.
+bootstrap-osv:
+	python -m scripts.bootstrap_osv
+
+bootstrap-osv-force:
+	python -m scripts.bootstrap_osv --force
 
 # Create the four topics. --if-not-exists makes this safe to rerun.
 # Retention: 604800000 ms is 7 days; 2592000000 ms is 30 days (for the DLQ).
@@ -79,7 +92,7 @@ topics:
 
 # Small, bounded run for development and demos (HF catalog sample, no OSV bootstrap).
 ingest-sample:
-	python -m ingestion.ingest_catalog --max-pages $(SAMPLE_PAGES) --max-repos $(SAMPLE_REPOS) --skip-osv
+	python -m ingestion.ingest_catalog --max-pages $(SAMPLE_PAGES) --max-repos $(SAMPLE_REPOS) --skip-osv --lineage-budget $(SAMPLE_LINEAGE_BUDGET)
 
 # Full catalog run. Long-running; intended for the final demo only.
 ingest:

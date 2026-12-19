@@ -1,25 +1,23 @@
 # File: scripts/debug/check_state.py
-# Purpose: Prints the three most recent OSV advisory runs and the stored OSV watermark from the state database.
+# Purpose: Prints the three most recent OSV advisory runs and the stored OSV watermark.
 # Contents: Module-level queries and prints. No functions.
-# Depends on: Python standard library (sqlite3). Reads data/state/state.db, tables runs and watermarks.
-# Used by: Run by hand when checking OSV ingestion: python scripts/debug/check_state.py
+# Depends on: ingestion.db (transaction).
+# Used by: Run by hand: python -m scripts.debug.check_state
 
 """
-Debug helper: show recent OSV advisory runs and the OSV watermark from the state database.
+Debug helper: show recent OSV advisory runs and the OSV watermark.
 """
 
-import sqlite3
+from ingestion import db
 
-# Connection to the state database. Read-only use; no changes are written.
-c = sqlite3.connect("data/state/state.db")
+with db.transaction() as conn:
+    runs = conn.execute(
+        "SELECT run_id, status, rows_in, rows_out FROM runs "
+        "WHERE entity = 'osv_pypi_advisories' ORDER BY started_at DESC LIMIT 3"
+    ).fetchall()
+    watermark = conn.execute(
+        "SELECT entity, last_modified FROM watermarks WHERE entity = 'osv_pypi_advisories'"
+    ).fetchall()
 
-# Latest three OSV runs, newest first.
-print(c.execute(
-    "select run_id, status, rows_in, rows_out from runs "
-    "where entity = 'osv_pypi_advisories' order by started_at desc limit 3"
-).fetchall())
-
-# Stored watermark for the OSV source, if one exists.
-print(c.execute(
-    "select entity, last_modified from watermarks where entity = 'osv_pypi_advisories'"
-).fetchall())
+print(runs)
+print(watermark)

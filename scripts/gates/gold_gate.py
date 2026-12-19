@@ -1,7 +1,7 @@
 # File: scripts/gates/gold_gate.py
 # Purpose: Promotion gate for the Gold layer. Builds Gold into a staging folder, runs the Gold checks against it, and promotes it to the published folder only if everything passes.
 # Contents: PUBLISHED, STAGING, PREVIOUS paths, BLOCKED_EXIT_CODE, decide(), count_failures(), run_step(), seed_daily_metrics(), break_staging_row(), promote(), record_run(), finish(), main().
-# Depends on: delta (DeltaTable), config.settings (STATE_DB_PATH), spark_jobs.silver_model_licenses (build_spark), and the modules spark_jobs.gold_tables and scripts.checks.check_gold, which run as subprocesses.
+# Depends on: delta (DeltaTable), ingestion.state_store (record_gold_run), spark_jobs.silver_model_licenses (build_spark), and the modules spark_jobs.gold_tables and scripts.checks.check_gold, which run as subprocesses.
 # Used by: The Makefile targets gold-gate and gold-gate-demo, the Airflow DAG (gold_gate task), and tests/unit/test_gold_gate.py.
 
 """
@@ -20,7 +20,6 @@ Run: python -m scripts.gates.gold_gate
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import uuid
@@ -28,8 +27,8 @@ from datetime import UTC, datetime
 
 from delta import DeltaTable
 
-from config.settings import STATE_DB_PATH
 from spark_jobs.silver_model_licenses import build_spark
+from ingestion.state_store import record_gold_run
 
 # Published Gold folder. Readers use this path.
 PUBLISHED = os.path.join("data", "gold")
@@ -150,7 +149,7 @@ def promote(staging=STAGING, published=PUBLISHED, previous=PREVIOUS):
 
 
 def record_run(run_id, started, finished, status, stage, failed_checks, detail):
-    """Write one row to the gold_runs table in the state database, creating the table if needed.
+    """Write one row to gold_runs in Postgres.
 
     Args:
         run_id: Unique run identifier.
@@ -161,23 +160,15 @@ def record_run(run_id, started, finished, status, stage, failed_checks, detail):
         failed_checks: Number of failed checks.
         detail: Short text explaining the outcome.
     """
-    os.makedirs(os.path.dirname(STATE_DB_PATH), exist_ok=True)
-    with sqlite3.connect(STATE_DB_PATH) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS gold_runs (
-                run_id        TEXT PRIMARY KEY,
-                started_at    TEXT NOT NULL,
-                finished_at   TEXT NOT NULL,
-                status        TEXT NOT NULL,
-                stage         TEXT NOT NULL,
-                failed_checks INTEGER NOT NULL,
-                detail        TEXT
-            )
-        """)
-        conn.execute(
-            "INSERT INTO gold_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, started, finished, status, stage, failed_checks, detail),
-        )
+    record_gold_run(
+        run_id,
+        datetime.fromisoformat(started),
+        datetime.fromisoformat(finished),
+        status,
+        stage,
+        failed_checks,
+        detail,
+    )
 
 
 def finish(run_id, started, status, stage, failed_checks, detail):

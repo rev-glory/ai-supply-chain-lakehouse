@@ -14,6 +14,9 @@ import os
 import pytest
 
 from scripts.gates.gold_gate import count_failures, decide, promote
+from datetime import UTC, datetime
+
+from ingestion import db, state_store
 
 
 def make_root(base, name, content):
@@ -88,3 +91,15 @@ def test_promote_works_when_nothing_is_published_yet(tmp_path):
     promote(staging=staging, published=published, previous=previous)
 
     assert (tmp_path / "published" / "marker.txt").read_text() == "v1"
+
+def test_record_gold_run_writes_row(pg_schema):
+    started = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
+    finished = datetime(2026, 12, 19, 10, 5, tzinfo=UTC)
+
+    state_store.record_gold_run("run-g1", started, finished, "blocked", "checks", 2, "2 check(s) failed")
+
+    with db.transaction() as conn:
+        row = conn.execute(
+            "SELECT status, stage, failed_checks FROM gold_runs WHERE run_id = %s", ("run-g1",)
+        ).fetchone()
+    assert row == ("blocked", "checks", 2)

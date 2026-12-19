@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from ingestion import ingest_catalog, state_store
 from ingestion.hf_client import DATASETS, MODELS
+from tests.conftest import RecordingProducer
 
 
 class FakeResponse:
@@ -128,8 +129,8 @@ def test_models_and_datasets_have_independent_watermarks(env):
     """Running both entities stores a separate watermark for each."""
     records = [record("org/a", utc(2026, 11, 20, 10, 0))]
 
-    ingest_catalog.run_entity(CatalogSession(records), MODELS, bronze_root=str(env / "bronze"))
-    ingest_catalog.run_entity(CatalogSession(records), DATASETS, bronze_root=str(env / "bronze"))
+    ingest_catalog.run_entity(CatalogSession(records), MODELS, bronze_root=str(env / "bronze"), producer=RecordingProducer())
+    ingest_catalog.run_entity(CatalogSession(records), DATASETS, bronze_root=str(env / "bronze"), producer=RecordingProducer())
 
     assert state_store.get_watermark("hf_models") == utc(2026, 11, 20, 10, 0)
     assert state_store.get_watermark("hf_datasets") == utc(2026, 11, 20, 10, 0)
@@ -140,12 +141,14 @@ def test_datasets_run_does_not_touch_models_watermark(env):
     ingest_catalog.run_entity(
         CatalogSession([record("org/a", utc(2026, 11, 20, 10, 0))]),
         MODELS, bronze_root=str(env / "bronze"),
+        producer=RecordingProducer()
     )
     models_before = state_store.get_watermark("hf_models")
 
     ingest_catalog.run_entity(
         CatalogSession([record("ds/x", utc(2026, 11, 25, 9, 0))]),
         DATASETS, bronze_root=str(env / "bronze"),
+        producer=RecordingProducer()
     )
 
     assert state_store.get_watermark("hf_models") == models_before
@@ -168,6 +171,7 @@ def test_dataset_run_writes_repo_type_dataset_in_file_rows(env):
     ingest_catalog.run_entity(
         CatalogSession([record("ds/x", utc(2026, 11, 20, 10, 0))]),
         DATASETS, bronze_root=str(env / "bronze"),
+        producer=RecordingProducer()
     )
 
     import gzip

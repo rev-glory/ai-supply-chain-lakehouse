@@ -50,6 +50,8 @@ WATERMARK_KEY = "osv_pypi_advisories"
 # State-store key that records when the bootstrap last completed.
 BOOTSTRAP_KEY = "osv_pypi_bootstrap"
 
+ZIP_TARGET = "data/temp/all.zip"
+
 
 def _build_row(run_started_at, run_id, entity_name, raw_bytes):
     """Build one Bronze row for an advisory read from all.zip.
@@ -75,13 +77,15 @@ def _build_row(run_started_at, run_id, entity_name, raw_bytes):
     }
 
 
-def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
+def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None, collect=None):
     """Write every advisory JSON file in a zip to Bronze, in parts of PART_SIZE rows.
 
     Args:
         zip_path: Path to all.zip.
         bronze_root: Root folder for Bronze output.
         run_id: Run identifier. Generated from the current time if None.
+        collect: Optional list. When given, (advisory_id, modified) is appended
+            for every advisory written. Used to publish events after the load.
 
     Returns:
         A tuple (row_count, newest_modified). newest_modified is the latest "modified"
@@ -100,9 +104,12 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
             if info.is_dir() or not info.filename.endswith(".json"):
                 continue
             raw = z.read(info)
-            modified = parse_ts(json.loads(raw)["modified"])
+            record = json.loads(raw)
+            modified = parse_ts(record["modified"])
             if newest is None or modified > newest:
                 newest = modified
+            if collect is not None:
+                collect.append((record["id"], modified))
             part_rows.append(_build_row(run_started_at, run_id, info.filename, raw))
             if len(part_rows) == PART_SIZE:
                 file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
@@ -115,7 +122,6 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
         file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
         write_jsonl_gz(file_path, part_rows)
         bronze_files.append(file_path)
-
         total += len(part_rows)
 
     if bronze_files:
@@ -125,10 +131,7 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None):
         )
         log.info(
             "OSV bootstrap Bronze files uploaded to S3",
-            extra={
-                "run_id": run_id,
-                "uploaded_files": len(uploaded_uris),
-            },
+            extra={"run_id": run_id, "uploaded_files": len(uploaded_uris)},
         )
 
     return (total, newest)
@@ -314,7 +317,7 @@ def fetch_advisories(session, advisory_ids, workers=OSV_FETCH_CONCURRENCY):
         return results
 
 
-def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
+def run_osv(session, bronze_root=None, run_id=None, *, producer):
     """Run one incremental OSV sync.
 
     Reads modified_id.csv, selects advisories changed since the watermark, downloads them,
@@ -334,6 +337,13 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
         RuntimeError: If any advisory download returns a status other than 200.
         Exception: Re-raises any other error after recording the run as failed.
     """
+    bronze_root = bronze_root or BRONZE_ROOT
+
+    if producer is None:
+        raise ValueError(
+            "run_osv requires a Kafka producer: the watermark may only move after a publish"
+        )
+
     started = datetime.now(UTC)
     run_id = run_id or started.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
     partition = started.strftime("%Y-%m-%d")
@@ -356,6 +366,9 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
             "run_id": run_id, "total_in_csv": len(parsed),
             "to_fetch": rows_in, "previous_watermark": str(previous_watermark),
         })
+
+        if not changed:
+            log.info("osv sync: nothing to fetch", extra={"run_id": run_id})
 
         advisory_ids = [advisory_id for _, advisory_id in changed]
         results = fetch_advisories(session, advisory_ids)
@@ -405,7 +418,7 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
             )
 
         if newest is not None:
-            if producer is not None and changed:
+            if changed:
                 events = [
                     {
                         "advisory_id": advisory_id,
@@ -423,43 +436,100 @@ def run_osv(session, bronze_root=BRONZE_ROOT, run_id=None, producer=None):
         finish_run(run_id, "failed", rows_in, rows_out)
         raise
 
+    log.info("osv sync done", extra={
+        "run_id": run_id, "fetched": rows_out, "watermark": str(newest) if newest else None,
+    })
+
     return {"advisories": rows_out}
 
 
-def bootstrap_and_set_watermark(zip_path):
-    """Load all.zip into Bronze and set the incremental watermark to the newest advisory.
+def bootstrap_load(zip_path, *, producer, run_id=None):
+    """Load all.zip into Bronze, publish one event per advisory, then set the incremental watermark.
+
+    Order: Bronze write, then publish, then watermark. If the publish fails, the
+    watermark is not set and the exception propagates, so the bootstrap is not
+    recorded as complete.
 
     Args:
         zip_path: Path to the downloaded all.zip.
+        producer: Kafka producer. Required.
+        run_id: Run identifier. Generated if None.
 
     Returns:
-        The number of advisories written.
+        The number of advisories written to Bronze.
+
+    Raises:
+        ValueError: If producer is None.
+        DeliveryError: If the publish fails.
     """
-    count, newest = osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT)
-    if newest is not None:
-        set_watermark(WATERMARK_KEY, newest)
+    if producer is None:
+        raise ValueError("bootstrap_load requires a Kafka producer: the watermark may only move after a publish")
+
+    run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
+    pairs = []
+    count, _newest = osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=run_id, collect=pairs)
+
+    if pairs:
+        events = [
+            {"advisory_id": advisory_id, "modified": modified.isoformat(), "run_id": run_id}
+            for advisory_id, modified in pairs
+        ]
+        publish_records(producer, OSV_TOPIC, events, key_field="advisory_id")
+        set_watermark(WATERMARK_KEY, max(modified for _, modified in pairs))
+
     return count
 
 
-def run_osv_pipeline(session, zip_target="data/temp/all.zip", producer=None, force_bootstrap=False):
-    """Run the bootstrap if needed, then the incremental sync.
-
-    The bootstrap runs when it has never completed, or when force_bootstrap is set.
+def run_osv_bootstrap(session, *, producer, zip_target=None, force=False):
+    """Run the one-time OSV bootstrap. Called only by scripts/bootstrap_osv.py.
 
     Args:
-        session: requests.Session for all downloads.
-        zip_target: Local path used for the all.zip download.
-        producer: Kafka producer for the incremental sync, or None.
-        force_bootstrap: Run the bootstrap even if it already completed.
+        session: requests.Session for the download.
+        producer: Kafka producer. Required.
+        zip_target: Local path for the all.zip download.
+        force: Run again even if the bootstrap already completed.
+
+    Returns:
+        The number of advisories loaded, or None if the bootstrap was already complete and force is False.
+
+    Raises:
+        ValueError: If producer is None.
     """
-    if force_bootstrap or get_watermark(BOOTSTRAP_KEY) is None:
-        log.info("osv bootstrap starting", extra={"forced": force_bootstrap})
-        os.makedirs(os.path.dirname(zip_target), exist_ok=True)
-        count = download_and_bootstrap_all_zip(
-            session, zip_target, bootstrap=bootstrap_and_set_watermark,
-        )
-        # Recorded only after the zip loaded successfully and was deleted.
-        set_watermark(BOOTSTRAP_KEY, datetime.now(UTC))
-        log.info("osv bootstrap done", extra={"rows": count})
+    zip_target = zip_target or ZIP_TARGET
+    if producer is None:
+        raise ValueError("run_osv_bootstrap requires a Kafka producer")
+
+    if not force and get_watermark(BOOTSTRAP_KEY) is not None:
+        log.info("osv bootstrap already completed")
+        return None
+
+    os.makedirs(os.path.dirname(zip_target), exist_ok=True)
+    count = download_and_bootstrap_all_zip(
+        session,
+        zip_target,
+        bootstrap=lambda path: bootstrap_load(path, producer=producer),
+    )
+    # Recorded only after the load, the publish, and the zip deletion have all succeeded.
+    set_watermark(BOOTSTRAP_KEY, datetime.now(UTC))
+    log.info("osv bootstrap done", extra={"rows": count})
+    return count
+
+
+def run_osv_pipeline(session, *, producer):
+    """Run the incremental OSV sync. The bootstrap must already have run.
+
+    Args:
+        session: requests.Session for the downloads.
+        producer: Kafka producer. Required.
+
+    Raises:
+        ValueError: If producer is None.
+        RuntimeError: If the OSV bootstrap has never completed.
+    """
+    if producer is None:
+        raise ValueError("run_osv_pipeline requires a Kafka producer")
+
+    if get_watermark(BOOTSTRAP_KEY) is None:
+        raise RuntimeError("OSV bootstrap has not run. Run: make bootstrap-osv")
 
     run_osv(session, bronze_root=BRONZE_ROOT, producer=producer)

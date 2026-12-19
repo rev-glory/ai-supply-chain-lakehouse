@@ -21,6 +21,7 @@ import pytest
 from pathlib import Path
 from ingestion import osv_client
 from ingestion import state_store
+from tests.conftest import RecordingProducer
 
 
 def build_zip(path, entries):
@@ -201,6 +202,6 @@ def test_bootstrap_upload_failure_does_not_set_watermark(
     )
 
     with pytest.raises(RuntimeError, match="S3 upload failed"):
-        osv_client.bootstrap_and_set_watermark(str(zip_path))
+        osv_client.bootstrap_load(str(zip_path), producer=RecordingProducer())
 
-    assert state_store.get_watermark("osv_pypi_advisories") is None
+    assert state_store.get_watermark(osv_client.WATERMARK_KEY) is None

@@ -16,6 +16,9 @@ services:
       - "8333:8333"
       - "8888:8888"
     volumes:
-      - ./data/seaweedfs:/data
+      - seaweedfs_data:/data
       - ./config/seaweedfs_s3.json:/etc/seaweedfs/s3.json:ro
     restart: unless-stopped
+
+volumes:
+  seaweedfs_data:

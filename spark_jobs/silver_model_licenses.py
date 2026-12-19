@@ -1,7 +1,7 @@
 # File: spark_jobs/silver_model_licenses.py
 # Purpose: Builds the Silver model_licenses table. Takes the newest Bronze row per model, extracts its license tag, maps it to a policy bucket, and records rejects.
 # Contents: Path and rule constants, build_spark(), read_latest_models(), extract_license(), load_mapping(), map_licenses(), write_merge(), write_rejects(), verify(), main().
-# Depends on: delta (DeltaTable, configure_spark_with_delta_pip), pyspark.sql, config.settings (STATE_DB_PATH), config/license_mapping.csv, and Bronze and Silver Delta data under data/.
+# Depends on: delta (DeltaTable, configure_spark_with_delta_pip), pyspark.sql, ingestion.state_store (replace_rejects), config/license_mapping.csv, and Bronze and Silver Delta data under data/.
 # Used by: The Makefile target silver-licenses, the Airflow DAG, and gold_tables.py (which reads its output). build_spark() is also imported by spark_jobs/gold_tables.py.
 
 """
@@ -12,9 +12,8 @@ silver.models), reads the license:<value> tag, normalizes it, and maps it
 through config/license_mapping.csv.
 
 - Mapped licenses get their policy_bucket.
-- Models with no license tag get policy_bucket 'unknown'.
-- Unmapped licenses get policy_bucket 'unknown'.
-- Both cases are written to rejected_records in the SQLite state DB.
+- Models with no license tag get policy_bucket 'unlicensed'. These are not rejects.
+- Unmapped licenses get policy_bucket 'unknown'. These are written to rejected_records.
 
 Rerunning on the same Bronze data leaves the Delta table unchanged.
 
@@ -22,7 +21,6 @@ Run from the project root: python -m spark_jobs.silver_model_licenses
 """
 
 import os
-import sqlite3
 from datetime import UTC, datetime
 
 from delta import DeltaTable, configure_spark_with_delta_pip
@@ -30,7 +28,7 @@ from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import ArrayType, StringType
 
-from config.settings import STATE_DB_PATH
+from ingestion.state_store import replace_rejects
 
 # Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
@@ -55,7 +53,6 @@ TAGS_SCHEMA = ArrayType(StringType())
 
 # Maps a non-mapped status to the reason stored in rejected_records.
 REJECT_REASONS = {
-    "missing": "missing_license_tag",
     "unmapped": "unmapped_license",
 }
 
@@ -181,11 +178,9 @@ def map_licenses(df, mapping):
     """Join each model's license key to the mapping and set its status and bucket.
 
     mapping_status is one of:
-        missing: the model has no license tag.
-        unmapped: the tag is not in the mapping file.
-        mapped: the tag has a policy bucket.
-
-    Missing and unmapped models get policy_bucket "unknown".
+        missing:  the model has no license tag. Bucket "unlicensed".
+        unmapped: the tag is not in the mapping file. Bucket "unknown".
+        mapped:   the tag has a policy bucket from the mapping file.
 
     Args:
         df: Output of extract_license().
@@ -203,14 +198,16 @@ def map_licenses(df, mapping):
         .otherwise(F.lit("mapped"))
     )
 
+    bucket = (
+        F.when(F.col("mapping_status") == "mapped", F.col("policy_bucket"))
+        .when(F.col("mapping_status") == "missing", F.lit("unlicensed"))
+        .otherwise(F.lit("unknown"))
+    )
+
     return (
         joined
         .withColumn("mapping_status", status)
-        .withColumn(
-            "policy_bucket",
-            F.when(F.col("mapping_status") == "mapped", F.col("policy_bucket"))
-            .otherwise(F.lit("unknown")),
-        )
+        .withColumn("policy_bucket", bucket)
         .select(
             "model_id",
             "license_raw",
@@ -245,9 +242,7 @@ def write_merge(spark, df):
 
 
 def write_rejects(rejects, run_id):
-    """Replace this table's rows in rejected_records with the current run's rejects.
-
-    Deleting the old rows first means reruns do not pile up duplicates.
+    """Replace this source's rows in rejected_records with the current build's rejects.
 
     Args:
         rejects: List of Row objects with model_id, license_raw, and mapping_status.
@@ -256,43 +251,11 @@ def write_rejects(rejects, run_id):
     Returns:
         The number of reject rows written.
     """
-    os.makedirs(os.path.dirname(STATE_DB_PATH), exist_ok=True)
-    now = datetime.now(UTC).isoformat()
-
-    with sqlite3.connect(STATE_DB_PATH) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS rejected_records (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id       TEXT NOT NULL,
-                source_table TEXT NOT NULL,
-                source_key   TEXT,
-                stage        TEXT NOT NULL,
-                reason       TEXT NOT NULL,
-                detail       TEXT,
-                created_at   TEXT NOT NULL
-            )
-        """)
-        conn.execute("DELETE FROM rejected_records WHERE source_table = ?", (SOURCE_TABLE,))
-        conn.executemany(
-            """
-            INSERT INTO rejected_records
-                (run_id, source_table, source_key, stage, reason, detail, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    run_id,
-                    SOURCE_TABLE,
-                    r["model_id"],
-                    "license_mapping",
-                    REJECT_REASONS[r["mapping_status"]],
-                    r["license_raw"],
-                    now,
-                )
-                for r in rejects
-            ],
-        )
-    return len(rejects)
+    rows = [
+        (r["model_id"], "license_mapping", REJECT_REASONS[r["mapping_status"]], r["license_raw"])
+        for r in rejects
+    ]
+    return replace_rejects(SOURCE_TABLE, run_id, rows)
 
 
 def verify(spark):
@@ -355,7 +318,7 @@ def main():
     result = map_licenses(with_license, mapping)
 
     rejects = (
-        result.filter(F.col("mapping_status") != "mapped")
+        result.filter(F.col("mapping_status") == "unmapped")
         .select("model_id", "license_raw", "mapping_status")
         .collect()
     )

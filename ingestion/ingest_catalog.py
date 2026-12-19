@@ -28,6 +28,7 @@ from config.settings import (
     HF_TOKEN,
     OSV_FETCH_CONCURRENCY,
     OVERLAP_MINUTES,
+    LINEAGE_FETCH_BUDGET
 )
 from ingestion.hf_client import (
     DATASETS,
@@ -37,6 +38,7 @@ from ingestion.hf_client import (
     fetch_catalog_pages,
     fetch_file,
 )
+from ingestion.lineage import enqueue_refs, expand_lineage
 from ingestion.io_utils import write_jsonl_gz
 from ingestion.kafka_producer import (
     HF_DATASETS_TOPIC,
@@ -51,6 +53,7 @@ from ingestion.state_store import (
     get_watermark,
     set_watermark,
     start_run,
+    add_known_ids
 )
 from ingestion.timeutil import parse_ts
 
@@ -78,7 +81,11 @@ MODEL_FIRST_PAGE_PARAMS = {**BASE_PARAMS, "expand[]": MODEL_EXPAND}
 DATASET_FIRST_PAGE_PARAMS = {**BASE_PARAMS, "expand[]": DATASET_EXPAND}
 
 # Files downloaded for each repo.
-REPO_FILENAMES = ["README.md", "config.json"]
+# Files downloaded for each repo, per entity. Models have config.json; datasets have dataset_info.json.
+REPO_FILENAMES = {
+    "hf_models": ["README.md", "config.json"],
+    "hf_datasets": ["README.md", "dataset_info.json"],
+}
 
 
 def collect_new_records(session, entity, prev_watermark, max_pages=None):
@@ -116,6 +123,32 @@ def collect_new_records(session, entity, prev_watermark, max_pages=None):
 
     return new_records, new_watermark
 
+def safe_watermark(new_records, targets, entity, prev_watermark):
+    """Return the watermark that is safe to store after a possibly capped run.
+
+    The watermark must not pass any record whose repo files were not fetched.
+    Records are listed newest first, so the skipped records are the ones after
+    the last fetched record.
+
+    Args:
+        new_records: All records collected this run, newest first.
+        targets: The records whose repo files were fetched (a prefix of new_records).
+        entity: Entity the records belong to (used for the id field).
+        prev_watermark: Watermark before this run, or None.
+
+    Returns:
+        A timezone-aware datetime to store, or None if nothing can be stored.
+    """
+    if not targets:
+        return None
+
+    skipped = new_records[len(targets):]
+    if not skipped:
+        # Full coverage: the newest record's timestamp is safe.
+        return parse_ts(new_records[0]["lastModified"])
+
+    oldest_skipped = min(parse_ts(r["lastModified"]) for r in skipped)
+    return oldest_skipped
 
 def build_record_row(run_started_at, run_id, entity, record):
     """Build one Bronze row for a catalog record.
@@ -181,7 +214,7 @@ def fetch_repo_files(session, entity, repos, workers, gate):
     Returns:
         A list of fetch result dicts, in the same order as the (repo, filename) jobs.
     """
-    jobs = [(r[entity.id_field], f) for r in repos for f in REPO_FILENAMES]
+    jobs = [(r[entity.id_field], f) for r in repos for f in REPO_FILENAMES[entity.name]]
 
     def work(job):
         """Fetch one (repo_id, filename) pair."""
@@ -217,7 +250,7 @@ def build_change_event(run_id, entity, record):
     }
 
 
-def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None, max_repos=None, producer=None):
+def run_entity(session, entity: Entity, bronze_root=None, max_pages=None, max_repos=None, *, producer):
     """Run one ingestion pass for an entity: list, fetch files, write Bronze, publish events.
 
     The watermark moves only after the Kafka publish succeeds. If anything fails, the run is
@@ -237,6 +270,7 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
     Raises:
         Exception: Re-raises any error after recording the run as failed.
     """
+    bronze_root = bronze_root or BRONZE_ROOT
     run_started_at = datetime.now(UTC)
     partition_date = run_started_at.strftime("%Y-%m-%d")
     run_id = run_started_at.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
@@ -256,6 +290,11 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
     # Read the watermark from the last successful run.
     previous_watermark = get_watermark(entity.name)
 
+    if producer is None:
+        raise ValueError(
+            "run_entity requires a Kafka producer: the watermark may only move after a publish"
+        )
+
     # Record the run start in the state database.
     start_run(run_id, entity.name)
 
@@ -266,7 +305,7 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
 
     try:
         # List new records since the watermark.
-        new_records, new_watermark = collect_new_records(session, entity, previous_watermark, max_pages)
+        new_records, _ = collect_new_records(session, entity, previous_watermark, max_pages)
         rows_in = len(new_records)
 
         log.info("records collected", extra={"run_id": run_id, "entity": entity.name, "records": rows_in})
@@ -286,7 +325,6 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
             results = fetch_repo_files(session, entity, chunk, HF_REPO_FETCH_CONCURRENCY, gate)
             file_rows = [build_file_row(run_started_at, run_id, r) for r in results]
 
-            part += 1
             file_path = bronze_repo_files_path(part)
             write_jsonl_gz(file_path, file_rows)
             bronze_files.append(file_path)
@@ -328,15 +366,22 @@ def run_entity(session, entity: Entity, bronze_root=BRONZE_ROOT, max_pages=None,
                 },
             )
 
-        # Publish change events, then move the watermark. Order matters: the watermark moves
-        # only after a successful publish.
+        new_watermark = safe_watermark(new_records, targets, entity, previous_watermark)
         if new_watermark is not None:
-            if producer is not None and new_records:
+            if new_records:
                 topic = HF_MODELS_TOPIC if entity.name == "hf_models" else HF_DATASETS_TOPIC
                 events = [build_change_event(run_id, entity, record) for record in new_records]
                 publish_records(producer, topic, events, key_field="id")
 
             set_watermark(entity.name, new_watermark)
+
+        # Lineage bookkeeping, after the publish. Record these ids as known, and queue the parents
+        # that models reference.
+        if new_records:
+            kind = "models" if entity.name == "hf_models" else "datasets"
+            add_known_ids(kind, [r[entity.id_field].lower() for r in new_records])
+            if kind == "models":
+                enqueue_refs(new_records, depth=1)
 
         # Mark the run as successful.
         finish_run(run_id, "success", rows_in, rows_out)
@@ -392,6 +437,7 @@ def main():
     parser.add_argument("--max-repos", type=int, default=None)
     parser.add_argument("--skip-osv", action="store_true")
     parser.add_argument("--force-osv-bootstrap", action="store_true")
+    parser.add_argument("--lineage-budget", type=int, default=LINEAGE_FETCH_BUDGET, help="Maximum parent fetches for lineage this run. 0 skips lineage.")
     args = parser.parse_args()
 
     configure()
@@ -406,8 +452,11 @@ def main():
     for entity in (MODELS, DATASETS):
         run_entity(hf_session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos, producer=producer)
 
+    if args.lineage_budget > 0:
+        expand_lineage(hf_session, producer, budget=args.lineage_budget)
+
     if not args.skip_osv:
-        run_osv_pipeline(osv_session, producer=producer, force_bootstrap=args.force_osv_bootstrap)
+        run_osv_pipeline(osv_session, producer=producer)
 
 
 if __name__ == "__main__":

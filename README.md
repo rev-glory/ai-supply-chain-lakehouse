@@ -404,7 +404,7 @@ Set these in the environment or in `.env`. Defaults are in `config/settings.py`,
 | `OVERLAP_MINUTES` | `15` | Watermark overlap window for Hugging Face ingestion |
 | `BRONZE_ROOT` | `data/bronze` | Bronze output directory |
 | `STATE_DB_PATH` | `data/state/state.db` | SQLite state database |
-| `HF_REPO_FETCH_CONCURRENCY` | `8` | Worker threads for repo file fetches |
+| `HF_REPO_FETCH_CONCURRENCY` | `16` | Worker threads for repo file fetches |
 | `HF_REPO_FETCH_CHUNK` | `500` | Repos per Bronze part file |
 | `HF_FILE_FETCH_DELAY_S` | `0` | Optional delay between file fetches |
 | `OSV_FETCH_CONCURRENCY` | `8` | Worker threads for OSV advisory fetches |

@@ -1,21 +1,23 @@
 # File: scripts/debug/check_watermark.py
-# Purpose: Prints the stored watermarks for the Hugging Face models, Hugging Face datasets, and OSV advisory sources.
+# Purpose: Prints the stored watermarks for the Hugging Face models, Hugging Face datasets, and OSV advisory sources, and the OSV bootstrap marker.
 # Contents: Module-level query and print. No functions.
-# Depends on: Python standard library (sqlite3). Reads data/state/state.db, table watermarks.
-# Used by: Run by hand when checking where each ingestion source left off: python scripts/debug/check_watermark.py
+# Depends on: ingestion.db (transaction).
+# Used by: Run by hand: python -m scripts.debug.check_watermark
 
 """
-Debug helper: show the stored watermark for each ingestion source.
+Debug helper: show the stored watermark for each ingestion source, and the OSV bootstrap marker.
 
 A missing row means the source has not completed a successful run yet.
 """
 
-import sqlite3
+from ingestion import db
 
-# Connection to the state database. Read-only use; no changes are written.
-c = sqlite3.connect("data/state/state.db")
+with db.transaction() as conn:
+    rows = conn.execute(
+        "SELECT entity, last_modified FROM watermarks "
+        "WHERE entity IN ('hf_models', 'hf_datasets', 'osv_pypi_advisories', 'osv_pypi_bootstrap') "
+        "ORDER BY entity"
+    ).fetchall()
 
-# Watermark for each of the three ingestion sources.
-print(c.execute(
-    "select entity, last_modified from watermarks where entity in ('hf_models','hf_datasets','osv_pypi_advisories')"
-).fetchall())
+for entity, value in rows:
+    print(f"{entity}: {value}")

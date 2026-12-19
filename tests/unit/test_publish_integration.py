@@ -13,14 +13,14 @@ to be available in tests/conftest.py.
 """
 
 import json
-import sqlite3
-from contextlib import closing
 
 import pytest
 from pathlib import Path
 
 from ingestion import hf_client, ingest_catalog, kafka_producer, osv_client, state_store
 from ingestion.kafka_producer import DeliveryError
+from ingestion import db
+
 
 # URLs used by the fake OSV session. Must match the URLs in osv_client.
 CSV_URL = "https://storage.googleapis.com/osv-vulnerabilities/PyPI/modified_id.csv"
@@ -28,7 +28,6 @@ ADVISORY_URL = "https://storage.googleapis.com/osv-vulnerabilities/PyPI/{}.json"
 
 # State-store key for the OSV incremental watermark.
 WATERMARK_KEY = "osv_pypi_advisories"
-
 
 class RecordingProducer:
     """Fake producer. Accepts every message and reports successful delivery."""
@@ -167,13 +166,15 @@ def run_statuses(env):
     """Return the status of every run in the state database, oldest first.
 
     Args:
-        env: Test environment (unused in the body, but it ensures the database is set up).
+        env: Test environment. Unused in the body, but it makes the fixture set up the database.
 
     Returns:
         A list of status strings.
     """
-    with closing(sqlite3.connect(state_store.DATABASE_PATH)) as conn:
-        rows = conn.execute("SELECT status FROM runs ORDER BY started_at").fetchall()
+    with db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT status FROM runs ORDER BY started_at, run_id"
+        ).fetchall()
     return [row[0] for row in rows]
 
 
@@ -190,19 +191,6 @@ def test_run_entity_publishes_one_message_per_new_record(env):
     assert [key for _, key, _ in producer.sent] == [b"org/a", b"org/b"]
     assert all(topic == kafka_producer.HF_MODELS_TOPIC for topic, _, _ in producer.sent)
 
-
-def test_run_entity_without_producer_does_not_publish(env, monkeypatch):
-    """With no producer, publish_records is never called."""
-    def fail_if_called(*args, **kwargs):
-        """Fail the test if the publish function is called."""
-        raise AssertionError("publish_records should not be called")
-
-    monkeypatch.setattr(ingest_catalog, "publish_records", fail_if_called)
-
-    ingest_catalog.run_entity(
-        hf_session([make_model("org/a")]), hf_client.MODELS,
-        bronze_root=str(env / "bronze"),
-    )
 
 def test_run_entity_uploads_created_bronze_files(env, monkeypatch):
     uploaded = {}
@@ -222,6 +210,7 @@ def test_run_entity_uploads_created_bronze_files(env, monkeypatch):
         hf_session([make_model("org/a")]),
         hf_client.MODELS,
         bronze_root=str(bronze_root),
+        producer=RecordingProducer()
     )
 
     assert uploaded["bronze_root"] == str(bronze_root)
@@ -304,6 +293,7 @@ def test_run_osv_uploads_created_bronze_files(env, monkeypatch):
     osv_client.run_osv(
         OsvSession(["2026-11-10T09:00:00Z,OSV-1"]),
         bronze_root=str(bronze_root),
+        producer=RecordingProducer()
     )
 
     assert uploaded["bronze_root"] == str(bronze_root)

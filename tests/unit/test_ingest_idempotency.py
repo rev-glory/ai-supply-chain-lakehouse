@@ -15,6 +15,7 @@ import json
 import pytest
 
 from ingestion import hf_client, ingest_catalog, state_store
+from tests.conftest import RecordingProducer
 
 
 class FakeResponse:
@@ -96,8 +97,8 @@ def test_rerun_does_not_duplicate_identical_payloads(env):
     """Two runs over the same model write two rows, and every row has the same payload hash."""
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
 
-    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, bronze_root=str(env / "bronze"))
-    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, bronze_root=str(env / "bronze"))
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, bronze_root=str(env / "bronze"), producer=RecordingProducer())
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, bronze_root=str(env / "bronze"), producer=RecordingProducer())
 
     rows = read_bronze(env / "bronze", "hf_models")
     hashes = [r["_payload_sha256"] for r in rows]
@@ -112,10 +113,10 @@ def test_watermark_does_not_move_backward_on_rerun(env):
     """The watermark after a second run is not earlier than after the first."""
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
 
-    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, producer=RecordingProducer())
     first = state_store.get_watermark("hf_models")
 
-    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, producer=RecordingProducer())
     second = state_store.get_watermark("hf_models")
 
     assert second >= first
@@ -124,7 +125,7 @@ def test_watermark_does_not_move_backward_on_rerun(env):
 def test_failed_run_leaves_watermark_unchanged(env):
     """A run that fails with HTTP 500 raises, and the watermark stays at its previous value."""
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
-    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS)
+    ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, producer=RecordingProducer())
     before = state_store.get_watermark("hf_models")
 
     class BrokenSession:
@@ -135,6 +136,6 @@ def test_failed_run_leaves_watermark_unchanged(env):
             return FakeResponse(500)
 
     with pytest.raises(RuntimeError):
-        ingest_catalog.run_entity(BrokenSession(), hf_client.MODELS)
+        ingest_catalog.run_entity(BrokenSession(), hf_client.MODELS, producer=RecordingProducer())
 
     assert state_store.get_watermark("hf_models") == before
