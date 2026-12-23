@@ -9,8 +9,6 @@ Idempotency tests for the Hugging Face ingestion: reruns, watermark movement,
 and failed runs.
 """
 
-import gzip
-import json
 
 import pytest
 
@@ -76,25 +74,15 @@ def fake_session(models, file_content=b"license: mit"):
     return Session()
 
 
-def read_bronze(bronze_root, layer):
-    """Read every row from the gzip files under one Bronze table.
-
-    Args:
-        bronze_root: Bronze root folder (a pytest tmp_path).
-        layer: Table folder name under the Bronze root.
-
-    Returns:
-        A list of dicts, one per line.
-    """
-    rows = []
-    for path in (bronze_root / layer).rglob("*.jsonl.gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            rows.extend(json.loads(line) for line in f)
-    return rows
+def read_bronze(_bronze_root, table):
+    """Read every row of a Bronze Delta table as dicts, from the test's BRONZE_DELTA_ROOT."""
+    from storage.delta_store import open_table
+    dt = open_table(table)
+    return [] if dt is None else dt.to_pyarrow_table().to_pylist()
 
 
 def test_rerun_does_not_duplicate_identical_payloads(env):
-    """Two runs over the same model write two rows, and every row has the same payload hash."""
+    """A rerun with an unchanged payload appends no new Bronze row (change detection skips it)."""
     models = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
 
     ingest_catalog.run_entity(fake_session(models), hf_client.MODELS, bronze_root=str(env / "bronze"), producer=RecordingProducer())
@@ -103,10 +91,8 @@ def test_rerun_does_not_duplicate_identical_payloads(env):
     rows = read_bronze(env / "bronze", "hf_models")
     hashes = [r["_payload_sha256"] for r in rows]
 
-    # Two runs may each append a row (the overlap re-read is expected),
-    # but every extra row must be an exact copy of the first.
     assert len(set(hashes)) == 1
-    assert len(rows) == 2
+    assert len(rows) == 1
 
 
 def test_watermark_does_not_move_backward_on_rerun(env):
@@ -139,3 +125,15 @@ def test_failed_run_leaves_watermark_unchanged(env):
         ingest_catalog.run_entity(BrokenSession(), hf_client.MODELS, producer=RecordingProducer())
 
     assert state_store.get_watermark("hf_models") == before
+
+def test_changed_payload_appends_new_row(env):
+    """A model whose payload changes between runs gets a second Bronze row."""
+    run1 = [make_model("org/a", "2026-11-20T10:00:00.000Z")]
+    run2 = [make_model("org/a", "2026-11-21T10:00:00.000Z")]
+
+    ingest_catalog.run_entity(fake_session(run1), hf_client.MODELS, producer=RecordingProducer())
+    ingest_catalog.run_entity(fake_session(run2), hf_client.MODELS, producer=RecordingProducer())
+
+    rows = read_bronze(env / "bronze", "hf_models")
+    assert len(rows) == 2
+    assert len({r["_payload_sha256"] for r in rows}) == 2

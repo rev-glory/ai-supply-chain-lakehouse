@@ -11,7 +11,7 @@ import psycopg
 import pytest
 
 from config import settings as cfg
-from ingestion import db, ingest_catalog, osv_client
+from ingestion import db
 
 class RecordingProducer:
     """Test double for the Kafka producer. Records every produce call and never fails."""
@@ -55,13 +55,11 @@ def pg_schema(monkeypatch):
 def env(tmp_path, monkeypatch, pg_schema):
     """Isolated state and Bronze folders for one test.
 
-    State lives in a fresh Postgres schema. Bronze and the temp folder point at tmp_path,
-    so no test writes into the real data/ folder.
+    State lives in a fresh Postgres schema. Bronze Delta points at tmp_path,
+    so no test writes to SeaweedFS or the real data/ folder.
     """
-    bronze = tmp_path / "bronze"
-    monkeypatch.setattr(ingest_catalog, "BRONZE_ROOT", str(bronze))
-    monkeypatch.setattr(osv_client, "BRONZE_ROOT", str(bronze))
-    monkeypatch.setattr(osv_client, "ZIP_TARGET", str(tmp_path / "temp" / "all.zip"))
+    from storage import delta_store
+    monkeypatch.setattr(delta_store, "BRONZE_DELTA_ROOT", str(tmp_path / "bronze"))
     return tmp_path
 
 
@@ -70,3 +68,12 @@ def mock_s3_upload():
     """Replace S3 uploads with a no-op for tests that do not check uploads."""
     with mock.patch("storage.s3_client.upload_bronze_files", return_value=[]):
         yield
+
+
+# @pytest.fixture
+# def bronze_tmp(tmp_path, monkeypatch):
+#     """Point Bronze Delta at a local temp folder for one test. No SeaweedFS needed."""
+#     from storage import delta_store
+#     root = tmp_path / "bronze"
+#     monkeypatch.setattr(delta_store, "BRONZE_DELTA_ROOT", str(root))
+#     return root

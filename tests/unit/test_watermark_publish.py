@@ -104,7 +104,7 @@ def test_run_entity_publishes_before_watermark_moves(env):
 def test_run_osv_without_producer_raises(env):
     """run_osv refuses to run without a producer."""
     with pytest.raises(ValueError, match="Kafka producer"):
-        osv_client.run_osv(OsvSession(csv_with_one_entry()), bronze_root=str(env / "bronze"), producer=None)
+        osv_client.run_osv(OsvSession(csv_with_one_entry()), producer=None)
     assert state_store.get_watermark(osv_client.WATERMARK_KEY) is None
 
 
@@ -113,7 +113,6 @@ def test_run_osv_publish_failure_keeps_watermark(env):
     with pytest.raises(DeliveryError):
         osv_client.run_osv(
             OsvSession(csv_with_one_entry()),
-            bronze_root=str(env / "bronze"),
             producer=FailingProducer()
         )
     assert state_store.get_watermark(osv_client.WATERMARK_KEY) is None

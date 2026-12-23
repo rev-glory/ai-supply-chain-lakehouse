@@ -66,3 +66,9 @@ LINEAGE_FETCH_BUDGET = _int("LINEAGE_FETCH_BUDGET", 200)
 # Maximum hops from a catalog model when queuing ancestors. Matches the Gold bridge depth cap.
 LINEAGE_MAX_HOPS = _int("LINEAGE_MAX_HOPS", 25)
 
+# Bronze Delta root on the object store. Layer prefix per v4 section 3.
+BRONZE_DELTA_ROOT = os.environ.get("BRONZE_DELTA_ROOT", "s3://lakehouse/bronze")
+
+# Retention for Bronze Delta, in days. Must exceed the slowest downstream lag (v4 section 5.4).
+DELTA_RETENTION_DAYS = _int("DELTA_RETENTION_DAYS", 14)
+# Hash-based change detection looks back this many days for the latest stored hash per key.

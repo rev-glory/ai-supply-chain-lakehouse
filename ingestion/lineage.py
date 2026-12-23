@@ -1,13 +1,12 @@
 # File: ingestion/lineage.py
-# Purpose: Lineage parent ingestion. Queues base_model and dataset parents referenced by ingested models, fetches them within a per-run budget, writes them to Bronze, and marks each as ok or unresolvable.
+# Purpose: Lineage parent ingestion. Queues base_model and dataset parents referenced by ingested models, fetches them within a per-run budget, writes them to Bronze Delta, and marks each as ok or unresolvable.
 # Contents: API_BASE, lineage_refs(), enqueue_refs(), fetch_parent(), expand_lineage().
-# Depends on: config.settings (BRONZE_ROOT, LINEAGE_FETCH_BUDGET, LINEAGE_MAX_HOPS), ingestion.state_store, ingestion.io_utils, ingestion.kafka_producer, storage.s3_client, requests.
+# Depends on: config.settings (LINEAGE_FETCH_BUDGET, LINEAGE_MAX_HOPS), ingestion.state_store, ingestion.bronze_writer (write_entity_rows), ingestion.kafka_producer, requests.
 # Used by: ingestion/ingest_catalog.py (enqueue_refs in run_entity, expand_lineage in main).
 
 import hashlib
 import json
 import logging
-import os
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -15,11 +14,10 @@ from uuid import uuid4
 
 import requests
 
-from config.settings import BRONZE_ROOT, LINEAGE_FETCH_BUDGET, LINEAGE_MAX_HOPS
+from config.settings import LINEAGE_FETCH_BUDGET, LINEAGE_MAX_HOPS
 from ingestion import state_store
-from ingestion.io_utils import write_jsonl_gz
+from ingestion.bronze_writer import write_entity_rows
 from ingestion.kafka_producer import HF_DATASETS_TOPIC, HF_MODELS_TOPIC, publish_records
-from storage.s3_client import upload_bronze_files
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +27,8 @@ API_BASE = {
     "datasets": "https://huggingface.co/api/datasets/",
 }
 
-# Bronze folder and change topic, by kind.
-BRONZE_DIR = {"models": "hf_models", "datasets": "hf_datasets"}
+# Bronze Delta table name and change topic, by kind.
+BRONZE_TABLE = {"models": "hf_models", "datasets": "hf_datasets"}
 TOPIC = {"models": HF_MODELS_TOPIC, "datasets": HF_DATASETS_TOPIC}
 
 # Statuses that mean the parent cannot be read: missing, gated, or private.
@@ -155,39 +153,32 @@ def fetch_parent(session, kind, repo_id):
     return "retry", None
 
 
-def _write_bronze(root, kind, started, run_id, fetched):
-    """Write fetched parent records to one Bronze part file. Returns the file path."""
-    partition = started.strftime("%Y-%m-%d")
-    path = os.path.join(
-        root, BRONZE_DIR[kind], f"ingestion_date={partition}", f"run_id={run_id}", "part-0001.jsonl.gz"
-    )
-    rows = []
-    for repo_id, record in fetched:
-        payload = json.dumps(record)
-        rows.append({
-            "_run_id": run_id,
-            "_ingested_at_utc": started.isoformat(),
-            "_source_url": API_BASE[kind] + repo_id,
-            "_source": "hf_lineage",
-            "_payload": payload,
-            "_payload_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-        })
-    write_jsonl_gz(path, rows)
-    return path
+def _entity_row(started, run_id, kind, repo_id, record):
+    """Build one Bronze row for a fetched parent, matching ENTITY_SCHEMA."""
+    payload = json.dumps(record)
+    return {
+        "entity_id": repo_id,
+        "_run_id": run_id,
+        "_ingested_at_utc": started.isoformat(),
+        "_source_url": API_BASE[kind] + repo_id,
+        "_source": "hf_lineage",
+        "_payload": payload,
+        "_payload_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        "ingestion_date": started.strftime("%Y-%m-%d"),
+    }
 
 
-def expand_lineage(session, producer, budget=LINEAGE_FETCH_BUDGET, bronze_root=None, run_id=None):
-    """Fetch up to budget pending parents, write them to Bronze, publish, and update their status.
+def expand_lineage(session, producer, budget=LINEAGE_FETCH_BUDGET, run_id=None):
+    """Fetch up to budget pending parents, write them to Bronze Delta, publish, and update their status.
 
-    Order for each kind: Bronze write, S3 upload, publish, then mark ok. A parent is marked
-    ok only after its publish succeeds. Unresolvable parents are recorded in rejected_records.
+    Order for each kind: Bronze write, publish, then mark ok. A parent is marked ok only
+    after its publish succeeds. Unresolvable parents are recorded in rejected_records.
     Transient failures stay pending for the next run.
 
     Args:
         session: requests.Session for the Hub API.
         producer: Kafka producer. Required.
         budget: Maximum number of parent fetches this run.
-        bronze_root: Bronze root folder. Defaults to BRONZE_ROOT.
         run_id: Run identifier. Generated if None.
 
     Returns:
@@ -199,7 +190,6 @@ def expand_lineage(session, producer, budget=LINEAGE_FETCH_BUDGET, bronze_root=N
     if producer is None:
         raise ValueError("expand_lineage requires a Kafka producer")
 
-    root = bronze_root or BRONZE_ROOT
     run_id = run_id or _new_run_id()
     started = datetime.now(UTC)
     counts = Counter()
@@ -220,8 +210,8 @@ def expand_lineage(session, producer, budget=LINEAGE_FETCH_BUDGET, bronze_root=N
         items = fetched[kind]
         if not items:
             continue
-        path = _write_bronze(root, kind, started, run_id, items)
-        upload_bronze_files(files=[path], bronze_root=root)
+        rows = [_entity_row(started, run_id, kind, repo_id, record) for repo_id, record in items]
+        write_entity_rows(BRONZE_TABLE[kind], rows)
         events = [
             {
                 "id": record["id"],

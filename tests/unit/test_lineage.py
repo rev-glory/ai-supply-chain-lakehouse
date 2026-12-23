@@ -68,12 +68,9 @@ class FailingProducer(RecordingProducer):
 
 @pytest.fixture
 def boot(env, monkeypatch):
-    """Point lineage at the test Bronze folder, stub S3 upload and retry sleeps."""
-    root = env / "bronze"
-    monkeypatch.setattr(lineage, "BRONZE_ROOT", str(root))
-    monkeypatch.setattr(lineage, "upload_bronze_files", lambda **kwargs: [])
+    """Stub retry sleeps so tests run fast. Bronze Delta is redirected by the env fixture."""
     monkeypatch.setattr(lineage.time, "sleep", lambda seconds: None)
-    return root
+    return env
 
 
 def url(kind, repo):
@@ -123,7 +120,8 @@ def test_ok_fetch_writes_publishes_and_marks_known(env, boot):
     assert state_store.lineage_status("models", "org/parent") == "ok"
     assert state_store.is_known("models", "org/parent")
     assert producer.topics == [HF_MODELS_TOPIC]
-    assert list(boot.rglob("*.jsonl.gz"))
+    from storage.delta_store import open_table
+    assert open_table("hf_models").to_pyarrow_table().num_rows == 1
 
 
 @pytest.mark.parametrize("code", [401, 403, 404])

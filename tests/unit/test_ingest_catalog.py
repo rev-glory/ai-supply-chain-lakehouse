@@ -159,18 +159,10 @@ def test_build_file_row_carries_repo_type():
 
 def test_dataset_run_writes_repo_type_dataset_in_file_rows(env):
     """Every repo file row written by a dataset run has repo_type set to dataset."""
+    from storage.delta_store import open_table
     ingest_catalog.run_entity(
         CatalogSession([record("ds/x", utc(2026, 11, 20, 10, 0))]),
-        DATASETS, bronze_root=str(env / "bronze"),
-        producer=RecordingProducer()
+        DATASETS, producer=RecordingProducer(),
     )
-
-    import gzip
-    import json
-
-    rows = []
-    for path in (env / "bronze" / "hf_datasets_repo_files").rglob("*.jsonl.gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            rows.extend(json.loads(line) for line in f)
-
+    rows = open_table("hf_repo_files").to_pyarrow_table().to_pylist()
     assert rows and all(r["repo_type"] == "dataset" for r in rows)

@@ -1,8 +1,8 @@
 # File: ingestion/osv_client.py
-# Purpose: Loads OSV PyPI vulnerability advisories into Bronze. Runs a one-time bootstrap from all.zip, then incremental syncs using modified_id.csv.
-# Contents: Constants (URLs, part size, keys), _build_row(), osv_bootstrap_from_zip(), _default_free_space(), download_all_zip(), fetch_all_zip_size(), download_and_bootstrap_all_zip(), parse_modified_csv(), select_changed(), fetch_advisories(), run_osv(), bootstrap_and_set_watermark(), run_osv_pipeline().
-# Depends on: config.settings, ingestion.io_utils, ingestion.kafka_producer, ingestion.state_store, ingestion.timeutil, requests (session passed in), Python standard library.
-# Used by: ingestion/ingest_catalog.py (run_osv_pipeline). Can also be imported by scripts/bootstrap_osv.py if present.
+# Purpose: Loads OSV PyPI vulnerability advisories into Bronze Delta. Runs a one-time bootstrap from all.zip, then incremental syncs using modified_id.csv and per-advisory API fetches.
+# Contents: Constants (URLs, part size, keys), _build_row(), osv_bootstrap_from_zip(), _default_free_space(), download_all_zip(), fetch_all_zip_size(), download_and_bootstrap_all_zip(), parse_modified_csv(), select_changed(), fetch_advisories(), run_osv(), bootstrap_load(), run_osv_bootstrap(), run_osv_pipeline().
+# Depends on: config.settings, ingestion.bronze_writer (write_osv_rows), ingestion.kafka_producer, ingestion.state_store, ingestion.timeutil, requests (session passed in), Python standard library.
+# Used by: ingestion/ingest_catalog.py (run_osv_pipeline), scripts/bootstrap_osv.py.
 
 import hashlib
 import json
@@ -14,22 +14,21 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from config.settings import BRONZE_ROOT, OSV_FETCH_CONCURRENCY
-from ingestion.io_utils import write_jsonl_gz
+from config.settings import OSV_FETCH_CONCURRENCY
+from ingestion.bronze_writer import write_osv_rows
 from ingestion.kafka_producer import OSV_TOPIC, publish_records
 from ingestion.state_store import finish_run, get_watermark, set_watermark, start_run
 from ingestion.timeutil import parse_ts
-from storage.s3_client import upload_bronze_files
 
 log = logging.getLogger(__name__)
 
-# Bronze table folder name for OSV advisories.
+# Bronze Delta table name for OSV advisories, relative to BRONZE_DELTA_ROOT.
 BRONZE_TABLE = "osv_pypi_advisories"
 
 # Full PyPI advisory archive, used for the one-time bootstrap.
 ALL_ZIP_URL = "https://storage.googleapis.com/osv-vulnerabilities/PyPI/all.zip"
 
-# Number of advisories per Bronze part file during bootstrap.
+# Advisories per write during bootstrap. Each batch is one Delta append.
 PART_SIZE = 10_000
 
 # Bytes read per chunk when downloading all.zip (1 MiB).
@@ -53,36 +52,40 @@ BOOTSTRAP_KEY = "osv_pypi_bootstrap"
 ZIP_TARGET = "data/temp/all.zip"
 
 
-def _build_row(run_started_at, run_id, entity_name, raw_bytes):
-    """Build one Bronze row for an advisory read from all.zip.
+def _advisory_row(run_started_at, run_id, source, source_url, advisory_id, modified, raw_bytes):
+    """Build one Bronze row for an advisory, matching OSV_SCHEMA.
 
     Args:
         run_started_at: UTC datetime when the run began.
         run_id: Run identifier.
-        entity_name: Name of the file inside the zip.
-        raw_bytes: The file's raw contents.
+        source: "osv_zip" for bootstrap rows, "osv_api" for incremental rows.
+        source_url: URL or zip path the payload came from.
+        advisory_id: OSV advisory ID, used as the change-detection key.
+        modified: The advisory's modified timestamp as text.
+        raw_bytes: The advisory's raw JSON bytes.
 
     Returns:
-        A dict with the Bronze columns. _payload is the decoded JSON text.
+        A dict with every column in OSV_SCHEMA.
     """
     payload = raw_bytes.decode("utf-8")
     return {
-        "_run_id": run_id,
+        "advisory_id": advisory_id,
+        "modified": modified,
         "_ingested_at_utc": run_started_at.isoformat(),
-        "_source_url": ALL_ZIP_URL,
-        "_source": "osv_zip",
-        "_entity_name": entity_name,
+        "_source_url": source_url,
+        "_source": source,
+        "_run_id": run_id,
         "_payload": payload,
         "_payload_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "ingestion_date": run_started_at.strftime("%Y-%m-%d"),
     }
 
 
-def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None, collect=None):
-    """Write every advisory JSON file in a zip to Bronze, in parts of PART_SIZE rows.
+def osv_bootstrap_from_zip(zip_path, run_id=None, collect=None):
+    """Write every advisory JSON file in a zip to Bronze Delta, in batches of PART_SIZE.
 
     Args:
         zip_path: Path to all.zip.
-        bronze_root: Root folder for Bronze output.
         run_id: Run identifier. Generated from the current time if None.
         collect: Optional list. When given, (advisory_id, modified) is appended
             for every advisory written. Used to publish events after the load.
@@ -93,12 +96,9 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None, colle
     """
     run_started_at = datetime.now(UTC)
     run_id = run_id or run_started_at.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
-    partition_date = run_started_at.strftime("%Y-%m-%d")
-    out_dir = os.path.join(bronze_root, BRONZE_TABLE, f"ingestion_date={partition_date}", f"run_id={run_id}")
 
-    part_rows, part_no, total = [], 1, 0
+    batch, total = [], 0
     newest = None
-    bronze_files = []
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             if info.is_dir() or not info.filename.endswith(".json"):
@@ -110,31 +110,31 @@ def osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=None, colle
                 newest = modified
             if collect is not None:
                 collect.append((record["id"], modified))
-            part_rows.append(_build_row(run_started_at, run_id, info.filename, raw))
-            if len(part_rows) == PART_SIZE:
-                file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
-                write_jsonl_gz(file_path, part_rows)
-                bronze_files.append(file_path)
-                total += len(part_rows)
-                part_rows, part_no = [], part_no + 1
+            batch.append(_advisory_row(
+                run_started_at, run_id, "osv_zip", ALL_ZIP_URL,
+                record["id"], record["modified"], raw,
+            ))
+            if len(batch) == PART_SIZE:
+                total += _write_batch(batch)
+                batch = []
 
-    if part_rows:
-        file_path = os.path.join(out_dir, f"part-{part_no:04d}.jsonl.gz")
-        write_jsonl_gz(file_path, part_rows)
-        bronze_files.append(file_path)
-        total += len(part_rows)
-
-    if bronze_files:
-        uploaded_uris = upload_bronze_files(
-            files=bronze_files,
-            bronze_root=bronze_root,
-        )
-        log.info(
-            "OSV bootstrap Bronze files uploaded to S3",
-            extra={"run_id": run_id, "uploaded_files": len(uploaded_uris)},
-        )
+    if batch:
+        total += _write_batch(batch)
 
     return (total, newest)
+
+
+def _write_batch(rows):
+    """Write one batch of advisory rows through the change-detection writer.
+
+    Args:
+        rows: List of dicts from _advisory_row().
+
+    Returns:
+        The number of rows actually appended (unchanged rows are skipped).
+    """
+    written, _skipped = write_osv_rows(BRONZE_TABLE, rows)
+    return written
 
 
 def _default_free_space(path):
@@ -317,28 +317,26 @@ def fetch_advisories(session, advisory_ids, workers=OSV_FETCH_CONCURRENCY):
         return results
 
 
-def run_osv(session, bronze_root=None, run_id=None, *, producer):
+def run_osv(session, run_id=None, *, producer):
     """Run one incremental OSV sync.
 
-    Reads modified_id.csv, selects advisories changed since the watermark, downloads them,
-    writes them to Bronze, publishes change events, then moves the watermark. The watermark
-    moves only after the publish succeeds.
+    Reads modified_id.csv, selects advisories changed since the watermark, fetches them,
+    writes changed ones to Bronze Delta, publishes change events, then moves the watermark.
+    The watermark moves only after the publish succeeds.
 
     Args:
         session: requests.Session for the downloads.
-        bronze_root: Root folder for Bronze output.
         run_id: Run identifier. Generated from the current time if None.
-        producer: Kafka producer, or None to skip publishing.
+        producer: Kafka producer. Required.
 
     Returns:
-        A dict with "advisories" (number of advisories written).
+        A dict with "advisories" (number of advisory rows appended to Bronze).
 
     Raises:
+        ValueError: If producer is None.
         RuntimeError: If any advisory download returns a status other than 200.
         Exception: Re-raises any other error after recording the run as failed.
     """
-    bronze_root = bronze_root or BRONZE_ROOT
-
     if producer is None:
         raise ValueError(
             "run_osv requires a Kafka producer: the watermark may only move after a publish"
@@ -346,15 +344,10 @@ def run_osv(session, bronze_root=None, run_id=None, *, producer):
 
     started = datetime.now(UTC)
     run_id = run_id or started.strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
-    partition = started.strftime("%Y-%m-%d")
-    out_dir = os.path.join(
-        bronze_root, BRONZE_TABLE, f"ingestion_date={partition}", f"run_id={run_id}"
-    )
 
     previous_watermark = get_watermark(WATERMARK_KEY)
     start_run(run_id, WATERMARK_KEY)
     rows_in = rows_out = 0
-    bronze_files = []
 
     try:
         csv_response = session.get(CSV_URL, stream=True, timeout=60)
@@ -382,40 +375,21 @@ def run_osv(session, bronze_root=None, run_id=None, *, producer):
                     "run_id": run_id, "advisory_id": advisory_id, "http_code": status,
                 })
                 raise RuntimeError(f"advisory {advisory_id} failed: {status}")
-            rows.append({
-                "_run_id": run_id,
-                "_ingested_at_utc": started.isoformat(),
-                "_source_url": ADVISORY_URL.format(advisory_id),
-                "_source": "osv_modified",
-                "_entity_name": f"{advisory_id}.json",
-                "_payload": raw.decode("utf-8"),
-                "_payload_sha256": hashlib.sha256(raw).hexdigest(),
-            })
+            rows.append(_advisory_row(
+                started, run_id, "osv_api", ADVISORY_URL.format(advisory_id),
+                advisory_id, ts.isoformat(), raw,
+            ))
             if newest is None or ts > newest:
                 newest = ts
 
         log.info("osv fetch summary", extra={
             "run_id": run_id, "fetched": len(rows), "workers": OSV_FETCH_CONCURRENCY,
         })
-        if rows:
-            file_path = os.path.join(out_dir, "part-0001.jsonl.gz")
-            write_jsonl_gz(file_path, rows)
-            bronze_files.append(file_path)
-        rows_out = len(rows)
 
-        # Upload completed Bronze files before publishing or advancing the watermark.
-        if bronze_files:
-            uploaded_uris = upload_bronze_files(
-                files=bronze_files,
-                bronze_root=bronze_root,
-            )
-            log.info(
-                "OSV Bronze files uploaded to S3",
-                extra={
-                    "run_id": run_id,
-                    "uploaded_files": len(uploaded_uris),
-                },
-            )
+        # Bronze first. Change detection skips advisories whose payload is unchanged.
+        written, skipped = write_osv_rows(BRONZE_TABLE, rows)
+        rows_out = written
+        log.info("osv bronze write", extra={"run_id": run_id, "written": written, "skipped": skipped})
 
         if newest is not None:
             if changed:
@@ -437,7 +411,7 @@ def run_osv(session, bronze_root=None, run_id=None, *, producer):
         raise
 
     log.info("osv sync done", extra={
-        "run_id": run_id, "fetched": rows_out, "watermark": str(newest) if newest else None,
+        "run_id": run_id, "appended": rows_out, "watermark": str(newest) if newest else None,
     })
 
     return {"advisories": rows_out}
@@ -456,7 +430,7 @@ def bootstrap_load(zip_path, *, producer, run_id=None):
         run_id: Run identifier. Generated if None.
 
     Returns:
-        The number of advisories written to Bronze.
+        The number of advisory rows appended to Bronze.
 
     Raises:
         ValueError: If producer is None.
@@ -467,7 +441,7 @@ def bootstrap_load(zip_path, *, producer, run_id=None):
 
     run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
     pairs = []
-    count, _newest = osv_bootstrap_from_zip(zip_path, bronze_root=BRONZE_ROOT, run_id=run_id, collect=pairs)
+    count, _newest = osv_bootstrap_from_zip(zip_path, run_id=run_id, collect=pairs)
 
     if pairs:
         events = [
@@ -490,7 +464,7 @@ def run_osv_bootstrap(session, *, producer, zip_target=None, force=False):
         force: Run again even if the bootstrap already completed.
 
     Returns:
-        The number of advisories loaded, or None if the bootstrap was already complete and force is False.
+        The number of advisory rows loaded, or None if the bootstrap was already complete and force is False.
 
     Raises:
         ValueError: If producer is None.
@@ -532,4 +506,4 @@ def run_osv_pipeline(session, *, producer):
     if get_watermark(BOOTSTRAP_KEY) is None:
         raise RuntimeError("OSV bootstrap has not run. Run: make bootstrap-osv")
 
-    run_osv(session, bronze_root=BRONZE_ROOT, producer=producer)
+    run_osv(session, producer=producer)

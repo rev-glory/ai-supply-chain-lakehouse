@@ -11,17 +11,11 @@ Each test builds a small zip in a temporary folder, runs the bootstrap on it,
 and reads back the Bronze rows it wrote.
 """
 
-import gzip
 import hashlib
-import json
 import zipfile
 from datetime import UTC, datetime
-import pytest
 
-from pathlib import Path
 from ingestion import osv_client
-from ingestion import state_store
-from tests.conftest import RecordingProducer
 
 
 def build_zip(path, entries):
@@ -40,21 +34,11 @@ def build_zip(path, entries):
     return path
 
 
-def read_bronze(bronze_root, layer):
-    """Read every row from the gzip files under one Bronze table.
-
-    Args:
-        bronze_root: Bronze root folder (a pytest tmp_path).
-        layer: Table folder name under the Bronze root.
-
-    Returns:
-        A list of dicts, one per line.
-    """
-    rows = []
-    for path in (bronze_root / layer).rglob("*.jsonl.gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            rows.extend(json.loads(line) for line in f)
-    return rows
+def read_bronze(_bronze_root, table):
+    """Read every row of a Bronze Delta table as dicts, from the test's BRONZE_DELTA_ROOT."""
+    from storage.delta_store import open_table
+    dt = open_table(table)
+    return [] if dt is None else dt.to_pyarrow_table().to_pylist()
 
 
 # Columns every OSV Bronze row must carry.
@@ -67,68 +51,60 @@ REQUIRED_KEYS = {
 MODIFIED = "2026-11-10T09:00:00Z"
 
 
-def test_one_row_per_json_entry(tmp_path):
+def test_one_row_per_json_entry(tmp_path, env):
     """Two JSON entries produce two Bronze rows, and the returned count is 2."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
         "PYSEC-2.json": '{"id": "PYSEC-2", "modified": "2026-11-10T09:00:00Z"}',
     })
 
-    total, _ = osv_client.osv_bootstrap_from_zip(
-        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
-    )
+    total, _ = osv_client.osv_bootstrap_from_zip(zip_path, run_id="run-1")
 
     rows = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")
     assert total == 2
     assert len(rows) == 2
 
 
-def test_rows_have_six_required_keys(tmp_path):
+def test_rows_have_six_required_keys(tmp_path, env):
     """Each row has the six required Bronze columns, and _source is osv_zip."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
     })
 
-    osv_client.osv_bootstrap_from_zip(
-        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
-    )
+    osv_client.osv_bootstrap_from_zip(zip_path, run_id="run-1")
 
     row = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")[0]
     assert REQUIRED_KEYS <= row.keys()
     assert row["_source"] == "osv_zip"
 
 
-def test_hash_matches_raw_bytes(tmp_path):
+def test_hash_matches_raw_bytes(tmp_path, env):
     """_payload is the exact file text, and _payload_sha256 is the hash of its UTF-8 bytes."""
     raw = '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z", "summary": "x"}'
     zip_path = build_zip(tmp_path / "all.zip", {"PYSEC-1.json": raw})
 
-    osv_client.osv_bootstrap_from_zip(
-        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
-    )
+    osv_client.osv_bootstrap_from_zip(zip_path, run_id="run-1")
 
     row = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")[0]
     assert row["_payload"] == raw
     assert row["_payload_sha256"] == hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def test_non_json_entries_are_skipped(tmp_path):
+def test_non_json_entries_are_skipped(tmp_path, env):
     """Entries that do not end in .json are ignored, and only the advisory is written."""
     zip_path = build_zip(tmp_path / "all.zip", {
         "PYSEC-1.json": '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}',
         "README.txt": "not an advisory",
     })
 
-    osv_client.osv_bootstrap_from_zip(
-        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
-    )
+    osv_client.osv_bootstrap_from_zip(zip_path, run_id="run-1")
 
     rows = read_bronze(tmp_path / "bronze", "osv_pypi_advisories")
     assert len(rows) == 1
     assert rows[0]["_payload"] == '{"id": "PYSEC-1", "modified": "2026-11-10T09:00:00Z"}'
 
 
-def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path):
+def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path, env):
     """The returned newest value is the latest modified time, regardless of entry order in the zip."""
     t1 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
     t2 = datetime(2026, 11, 11, 9, 0, tzinfo=UTC)
@@ -144,64 +120,7 @@ def test_newest_modified_is_maximum_with_out_of_order_entries(tmp_path):
         "PYSEC-A.json": f'{{"id": "PYSEC-A", "modified": "{iso(t1)}"}}',
     })
 
-    total, newest = osv_client.osv_bootstrap_from_zip(
-        zip_path, bronze_root=str(tmp_path / "bronze"), run_id="run-1"
-    )
+    total, newest = osv_client.osv_bootstrap_from_zip(zip_path, run_id="run-1")
 
     assert total == 3
     assert newest == t3
-
-def test_bootstrap_uploads_created_bronze_files(tmp_path, monkeypatch):
-    uploaded = {}
-
-    def record_upload(files, bronze_root, bucket=None):
-        uploaded["files"] = files
-        uploaded["bronze_root"] = bronze_root
-        return [f"s3://test-bucket/{Path(path).name}" for path in files]
-    monkeypatch.setattr(
-        osv_client, "upload_bronze_files", record_upload
-    )
-
-    zip_path = build_zip(
-        tmp_path / "advisories.zip",
-        {
-            "OSV-1.json": b'{"id": "OSV-1", "modified": "2026-11-10T09:00:00Z"}',
-            "OSV-2.json": b'{"id": "OSV-2", "modified": "2026-11-11T09:00:00Z"}',
-        },
-    )
-
-    bronze_root = tmp_path / "bronze"
-
-    total, newest = osv_client.osv_bootstrap_from_zip(
-        zip_path,
-        bronze_root=str(bronze_root),
-    )
-
-    assert total == 2
-    assert uploaded["bronze_root"] == str(bronze_root)
-    assert uploaded["files"]
-    assert all(Path(path).is_file() for path in uploaded["files"])
-    assert all(Path(path).suffix == ".gz" for path in uploaded["files"])
-
-def test_bootstrap_upload_failure_does_not_set_watermark(
-    tmp_path, monkeypatch, env
-):
-    def fail_upload(**kwargs):
-        raise RuntimeError("S3 upload failed")
-
-    monkeypatch.setattr(
-        osv_client, "upload_bronze_files", fail_upload
-    )
-    monkeypatch.setattr(
-        osv_client, "BRONZE_ROOT", str(env / "bronze")
-    )
-
-    zip_path = build_zip(
-        tmp_path / "advisories.zip",
-        {"OSV-1.json": b'{"id": "OSV-1", "modified": "2026-11-10T09:00:00Z"}'},
-    )
-
-    with pytest.raises(RuntimeError, match="S3 upload failed"):
-        osv_client.bootstrap_load(str(zip_path), producer=RecordingProducer())
-
-    assert state_store.get_watermark(osv_client.WATERMARK_KEY) is None

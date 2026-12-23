@@ -15,7 +15,6 @@ to be available in tests/conftest.py.
 import json
 
 import pytest
-from pathlib import Path
 
 from ingestion import hf_client, ingest_catalog, kafka_producer, osv_client, state_store
 from ingestion.kafka_producer import DeliveryError
@@ -190,60 +189,7 @@ def test_run_entity_publishes_one_message_per_new_record(env):
 
     assert [key for _, key, _ in producer.sent] == [b"org/a", b"org/b"]
     assert all(topic == kafka_producer.HF_MODELS_TOPIC for topic, _, _ in producer.sent)
-
-
-def test_run_entity_uploads_created_bronze_files(env, monkeypatch):
-    uploaded = {}
-
-    def record_upload(files, bronze_root, bucket=None):
-        uploaded["files"] = files
-        uploaded["bronze_root"] = bronze_root
-        return [f"s3://test-bucket/{Path(path).name}" for path in files]
-
-    monkeypatch.setattr(
-        ingest_catalog, "upload_bronze_files", record_upload
-    )
-
-    bronze_root = env / "bronze"
-
-    ingest_catalog.run_entity(
-        hf_session([make_model("org/a")]),
-        hf_client.MODELS,
-        bronze_root=str(bronze_root),
-        producer=RecordingProducer()
-    )
-
-    assert uploaded["bronze_root"] == str(bronze_root)
-    assert uploaded["files"]
-    assert all(Path(path).exists() for path in uploaded["files"])
-    assert all(Path(path).suffix == ".gz" for path in uploaded["files"])
-
-
-def test_run_entity_upload_failure_marks_run_failed(env, monkeypatch):
-    def fail_upload(**kwargs):
-        raise RuntimeError("S3 upload failed")
-
-    def fail_if_published(*args, **kwargs):
-        raise AssertionError("Kafka publishing must not happen")
-
-    monkeypatch.setattr(
-        ingest_catalog, "upload_bronze_files", fail_upload
-    )
-    monkeypatch.setattr(
-        ingest_catalog, "publish_records", fail_if_published
-    )
-
-    with pytest.raises(RuntimeError, match="S3 upload failed"):
-        ingest_catalog.run_entity(
-            hf_session([make_model("org/a")]),
-            hf_client.MODELS,
-            bronze_root=str(env / "bronze"),
-            producer=RecordingProducer(),
-        )
-
-    assert run_statuses(env) == ["failed"]
-    assert state_store.get_watermark("hf_models") is None
-
+    
 
 def test_run_entity_publish_failure_marks_run_failed(env):
     """A failed publish raises DeliveryError, marks the run failed, and leaves the watermark unset."""
@@ -263,7 +209,7 @@ def test_run_osv_publishes_one_event_per_advisory(env):
     producer = RecordingProducer()
 
     osv_client.run_osv(
-        OsvSession(csv), bronze_root=str(env / "bronze"), producer=producer,
+        OsvSession(csv), producer=producer,
     )
 
     assert all(topic == kafka_producer.OSV_TOPIC for topic, _, _ in producer.sent)
@@ -273,58 +219,6 @@ def test_run_osv_publishes_one_event_per_advisory(env):
     assert [event["advisory_id"] for event in events] == ["OSV-1", "OSV-2"]
     assert all("modified" in event and "run_id" in event for event in events)
 
-def test_run_osv_uploads_created_bronze_files(env, monkeypatch):
-    uploaded = {}
-
-    def record_upload(files, bronze_root, bucket=None):
-        uploaded["files"] = files
-        uploaded["bronze_root"] = bronze_root
-        return [
-            f"s3://test-bucket/{Path(path).name}"
-            for path in files
-        ]
-
-    monkeypatch.setattr(
-        osv_client, "upload_bronze_files", record_upload
-    )
-
-    bronze_root = env / "bronze"
-
-    osv_client.run_osv(
-        OsvSession(["2026-11-10T09:00:00Z,OSV-1"]),
-        bronze_root=str(bronze_root),
-        producer=RecordingProducer()
-    )
-
-    assert uploaded["bronze_root"] == str(bronze_root)
-    assert uploaded["files"]
-    assert all(Path(path).is_file() for path in uploaded["files"])
-    assert all(Path(path).suffix == ".gz" for path in uploaded["files"])
-
-def test_run_osv_upload_failure_marks_run_failed(env, monkeypatch):
-    def fail_upload(**kwargs):
-        raise RuntimeError("S3 upload failed")
-
-    def fail_if_published(*args, **kwargs):
-        raise AssertionError("Kafka publishing must not happen")
-
-    monkeypatch.setattr(
-        osv_client, "upload_bronze_files", fail_upload
-    )
-    monkeypatch.setattr(
-        osv_client, "publish_records", fail_if_published
-    )
-
-    with pytest.raises(RuntimeError, match="S3 upload failed"):
-        osv_client.run_osv(
-            OsvSession(["2026-11-10T09:00:00Z,OSV-1"]),
-            bronze_root=str(env / "bronze"),
-            producer=RecordingProducer(),
-        )
-
-    assert run_statuses(env) == ["failed"]
-    assert state_store.get_watermark(WATERMARK_KEY) is None
-
 
 def test_run_osv_publish_failure_marks_run_failed(env):
     """A failed OSV publish raises DeliveryError, marks the run failed, and leaves the OSV watermark unset."""
@@ -332,7 +226,7 @@ def test_run_osv_publish_failure_marks_run_failed(env):
 
     with pytest.raises(DeliveryError):
         osv_client.run_osv(
-            OsvSession(csv), bronze_root=str(env / "bronze"),
+            OsvSession(csv),
             producer=FailingProducer(),
         )
 
@@ -345,7 +239,7 @@ def test_run_osv_empty_csv_publishes_nothing(env):
     producer = RecordingProducer()
 
     osv_client.run_osv(
-        OsvSession([]), bronze_root=str(env / "bronze"), producer=producer,
+        OsvSession([]), producer=producer,
     )
 
     assert producer.sent == []

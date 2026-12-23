@@ -99,7 +99,7 @@ def test_no_watermark_fetches_every_row(env):
     ]
     session = OsvSession(csv)
 
-    osv_client.run_osv(session, bronze_root=str(env / "bronze"), producer=RecordingProducer())
+    osv_client.run_osv(session, producer=RecordingProducer())
 
     assert sorted(session.fetched) == ["OSV-1", "OSV-2"]
 
@@ -112,7 +112,7 @@ def test_stored_watermark_skips_rows_older_than_overlap(env):
     recent = watermark.isoformat().replace("+00:00", "Z")
     session = OsvSession([f"{old},OSV-OLD", f"{recent},OSV-RECENT"])
 
-    osv_client.run_osv(session, bronze_root=str(env / "bronze"), producer=RecordingProducer())
+    osv_client.run_osv(session, producer=RecordingProducer())
 
     assert session.fetched == ["OSV-RECENT"]
 
@@ -125,7 +125,7 @@ def test_failed_advisory_fetch_leaves_watermark_unchanged(env):
     session = OsvSession([f"{newer},OSV-BROKEN"], advisory_status={"OSV-BROKEN": 500})
 
     try:
-        osv_client.run_osv(session, bronze_root=str(env / "bronze"), producer=RecordingProducer())
+        osv_client.run_osv(session, producer=RecordingProducer())
     except RuntimeError:
         pass
 
@@ -143,6 +143,6 @@ def test_watermark_is_maximum_timestamp_with_out_of_order_csv(env):
         f"{t1.isoformat().replace('+00:00', 'Z')},OSV-A",
     ]
 
-    osv_client.run_osv(OsvSession(csv), bronze_root=str(env / "bronze"), producer=RecordingProducer())
+    osv_client.run_osv(OsvSession(csv), producer=RecordingProducer())
 
     assert state_store.get_watermark(WATERMARK_KEY) == t3

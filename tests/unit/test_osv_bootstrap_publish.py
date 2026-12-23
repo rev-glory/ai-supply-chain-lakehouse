@@ -53,9 +53,7 @@ class FailingProducer(RecordingProducer):
 
 @pytest.fixture
 def boot(tmp_path, monkeypatch, env):
-    """Point Bronze at the test folder and stub out S3 upload."""
-    monkeypatch.setattr(osv_client, "BRONZE_ROOT", str(env / "bronze"))
-    monkeypatch.setattr(osv_client, "upload_bronze_files", lambda **kwargs: [])
+    """Test setup for bootstrap tests. Bronze Delta is already redirected by the env fixture."""
     return tmp_path
 
 
@@ -125,7 +123,7 @@ def test_pipeline_runs_incremental_sync_after_bootstrap(env, monkeypatch):
     state_store.set_watermark(osv_client.BOOTSTRAP_KEY, parse_ts("2026-11-10T00:00:00Z"))
     calls = []
     monkeypatch.setattr(osv_client, "run_osv",
-                        lambda session, bronze_root, producer: calls.append(producer))
+                    lambda session, producer, run_id=None: calls.append(producer))
     producer = RecordingProducer()
 
     osv_client.run_osv_pipeline(object(), producer=producer)
