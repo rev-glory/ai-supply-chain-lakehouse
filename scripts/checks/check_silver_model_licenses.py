@@ -1,7 +1,7 @@
 # File: scripts/checks/check_silver_model_licenses.py
 # Purpose: Checks silver.model_licenses against Bronze, the license mapping CSV, and the rejected_records table. Prints PASS or FAIL per check and exits non-zero on failure.
 # Contents: Path constants, record(), build_spark(), load_mapping(), newest_bronze_tags(), expected_license(), one check_* function per rule, main().
-# Depends on: delta, pyspark.sql, config.settings (STATE_DB_PATH), config/license_mapping.csv, data/bronze/hf_models, data/silver/model_licenses and data/silver/models, and the rejected_records table in the state database.
+# Depends on: delta, pyspark.sql,, config/license_mapping.csv, data/bronze/hf_models, data/silver/model_licenses and data/silver/models, and the rejected_records table in the state database.
 # Used by: The Makefile target silver-check-licenses, which is part of silver-check.
 
 """
@@ -16,14 +16,13 @@ import glob
 import gzip
 import json
 import os
-import sqlite3
 import sys
 
 from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from config.settings import STATE_DB_PATH
+from ingestion.state_store import read_rejects
 
 # Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
@@ -225,13 +224,9 @@ def check_reject_store(silver):
     Args:
         silver: silver.model_licenses DataFrame.
     """
-    with sqlite3.connect(STATE_DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT source_key, reason FROM rejected_records WHERE source_table = ?",
-            (SOURCE_TABLE,),
-        ).fetchall()
+    rows = [(key, reason) for key, _detail, reason in read_rejects(SOURCE_TABLE)]
 
-    rejected_ids = {r[0] for r in rows}
+    rejected_ids = {key for key, _ in rows}
     not_rejected = silver.filter(F.col("mapping_status") != "mapped").select("model_id").collect()
     silver_rejected_ids = {r["model_id"] for r in not_rejected}
 
@@ -243,7 +238,7 @@ def check_reject_store(silver):
            f"only in store: {len(rejected_ids - silver_rejected_ids)}, "
            f"only in silver: {len(silver_rejected_ids - rejected_ids)}")
 
-    reasons = {r[1] for r in rows}
+    reasons = {reason for _, reason in rows}
     allowed = {"missing_license_tag", "unmapped_license"}
     record("reject reasons are the expected set", reasons <= allowed,
            f"reasons seen: {sorted(reasons)}")

@@ -15,8 +15,8 @@ from config import settings as cfg
 SCHEMA = None
 
 DDL = [
-    """CREATE TABLE IF NOT EXISTS watermarks (
-        entity        TEXT PRIMARY KEY,
+    """CREATE TABLE IF NOT EXISTS ingestion_watermarks (
+        source        TEXT PRIMARY KEY,
         last_modified TIMESTAMPTZ NOT NULL,
         updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
     )""",
@@ -65,7 +65,50 @@ DDL = [
         detail        TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS rejected_source_idx ON rejected_records (source_table)",
-    # gold_runs is added after gold_gate.py is reviewed.
+    # Layer watermarks (v4 §11.1). One row per table; the Delta version is stored, not a timestamp.
+    """CREATE TABLE IF NOT EXISTS silver_watermarks (
+        table_name      TEXT PRIMARY KEY,
+        bronze_version  BIGINT NOT NULL,
+        run_id          TEXT,
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    """CREATE TABLE IF NOT EXISTS gold_watermarks (
+        table_name     TEXT PRIMARY KEY,
+        silver_version BIGINT NOT NULL,
+        run_id         TEXT,
+        updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    # Quality results (v4 §10.3). One row per check per run.
+    """CREATE TABLE IF NOT EXISTS quality_results (
+        id            BIGSERIAL PRIMARY KEY,
+        run_id        TEXT NOT NULL,
+        check_name    TEXT NOT NULL,
+        layer         TEXT NOT NULL,
+        severity      TEXT NOT NULL,
+        passed        BOOLEAN NOT NULL,
+        observed      TEXT,
+        threshold     TEXT,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    # Run metrics (v4 §11.1). Written by every layer.
+    """CREATE TABLE IF NOT EXISTS run_metrics (
+        id                 BIGSERIAL PRIMARY KEY,
+        run_id             TEXT NOT NULL,
+        dag_id             TEXT,
+        task_id            TEXT,
+        source             TEXT,
+        layer              TEXT NOT NULL,
+        started_at         TIMESTAMPTZ,
+        finished_at        TIMESTAMPTZ,
+        rows_in            BIGINT,
+        rows_out           BIGINT,
+        rows_rejected      BIGINT,
+        changed_keys       BIGINT,
+        bytes_written      BIGINT,
+        rate_limit_events  INTEGER,
+        status             TEXT NOT NULL,
+        error_message      TEXT
+    )""",
 ]
 
 _SAFE_NAME = re.compile(r"[a-z_][a-z0-9_]*")

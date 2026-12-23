@@ -19,7 +19,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENDPOINT_URL = "http://127.0.0.1:9000"
+DEFAULT_ENDPOINT_URL = "http://127.0.0.1:8333"
 DEFAULT_BUCKET = "lakehouse"
 DEFAULT_REGION = "us-east-1"
 

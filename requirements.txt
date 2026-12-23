@@ -5,3 +5,4 @@ confluent-kafka==2.6.1
 pyspark==3.5.3
 delta-spark==3.3.0
 psycopg[binary]==3.2.3
+deltalake==0.22.3

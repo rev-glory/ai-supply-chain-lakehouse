@@ -1,7 +1,7 @@
 # File: spark_jobs/silver_model_lineage_edges.py
 # Purpose: Builds the Silver model_lineage_edges table from the newest Bronze payload per model. Extracts base_model and dataset tags as edges, validates them, and records rejects.
 # Contents: Constants (paths, regex patterns), known_model_ids(), extract_edges(), canonical_map(), canonicalize(), validate(), split_valid_and_rejects(), write_merge(), write_rejects(), verify(), main().
-# Depends on: delta (DeltaTable), pyspark.sql.functions, config.settings (STATE_DB_PATH), spark_jobs.silver_model_licenses (build_spark, read_latest_models), and data/silver/models.
+# Depends on: delta (DeltaTable), pyspark.sql.functions, ingestion.state_store (replace_rejects), spark_jobs.silver_model_licenses (build_spark, read_latest_models), and data/silver/models.
 # Used by: The Makefile target silver-lineage, the Airflow DAG, scripts/checks/check_silver_model_lineage_edges.py, and gold_tables.py (which reads its output).
 
 """
@@ -30,13 +30,12 @@ Run from the project root: python -m spark_jobs.silver_model_lineage_edges
 """
 
 import os
-import sqlite3
 from datetime import UTC, datetime
 
 from delta import DeltaTable
 from pyspark.sql import functions as F
 
-from config.settings import STATE_DB_PATH
+from ingestion.state_store import replace_rejects
 from spark_jobs.silver_model_licenses import build_spark, read_latest_models
 
 # Silver models table. Source of valid model IDs and their casing.
@@ -287,44 +286,13 @@ def write_rejects(rejects, run_id):
     Returns:
         The number of reject rows written.
     """
-    rows = rejects.collect()
-    os.makedirs(os.path.dirname(STATE_DB_PATH), exist_ok=True)
-    now = datetime.now(UTC).isoformat()
-
-    with sqlite3.connect(STATE_DB_PATH) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS rejected_records (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id       TEXT NOT NULL,
-                source_table TEXT NOT NULL,
-                source_key   TEXT,
-                stage        TEXT NOT NULL,
-                reason       TEXT NOT NULL,
-                detail       TEXT,
-                created_at   TEXT NOT NULL
-            )
-        """)
-        conn.execute("DELETE FROM rejected_records WHERE source_table = ?", (SOURCE_TABLE,))
-        conn.executemany(
-            """
-            INSERT INTO rejected_records
-                (run_id, source_table, source_key, stage, reason, detail, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    run_id,
-                    SOURCE_TABLE,
-                    r["child_id"],
-                    "lineage_validate",
-                    r["reject_reason"],
-                    r["raw_tag"],
-                    now,
-                )
-                for r in rows
-            ],
-        )
-    return len(rows)
+    rows = [
+        (r["child_id"], "lineage_validate", r["reject_reason"], r["raw_tag"])
+        for r in rejects.collect()
+    ]
+    # Each element is (source_key, stage, reason, detail).
+    # replace_rejects deletes this source's earlier rows in the same transaction.
+    return replace_rejects(SOURCE_TABLE, run_id, rows)
 
 
 def verify(spark):

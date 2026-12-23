@@ -37,7 +37,7 @@ POSTGRES_USER = os.environ.get("POSTGRES_USER", "lakehouse")
 
 # No default for the password. It must come from the environment (.env), never from source code.
 # The connection code reports a clear error when it is missing.
-POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD")
+POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "")
 
 # Separate database for tests, so tests never touch the real audit data.
 TEST_POSTGRES_DB = os.environ.get("TEST_POSTGRES_DB", "lakehouse_test")
@@ -60,18 +60,9 @@ OSV_FETCH_CONCURRENCY = _int("OSV_FETCH_CONCURRENCY", 8)
 # Days of overlap when reading modified_id.csv for OSV incremental sync.
 OSV_OVERLAP_DAYS = _int("OSV_OVERLAP_DAYS", 1)
 
-# SQLite state database for watermarks, runs, and rejected records. Replaced by Postgres in a later step.
-STATE_DB_PATH = os.environ.get("STATE_DB_PATH", "data/state/state.db")
-
 # Lineage parent ingestion. Maximum parent fetches per run, across models and datasets.
 LINEAGE_FETCH_BUDGET = _int("LINEAGE_FETCH_BUDGET", 200)
 
 # Maximum hops from a catalog model when queuing ancestors. Matches the Gold bridge depth cap.
 LINEAGE_MAX_HOPS = _int("LINEAGE_MAX_HOPS", 25)
 
-POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "127.0.0.1")
-POSTGRES_PORT = int(os.environ.get("POSTGRES_PORT", "5432"))
-POSTGRES_DB = os.environ.get("POSTGRES_DB", "lakehouse")
-POSTGRES_USER = os.environ.get("POSTGRES_USER", "lakehouse")
-POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "")
-TEST_POSTGRES_DB = os.environ.get("TEST_POSTGRES_DB", "lakehouse_test")

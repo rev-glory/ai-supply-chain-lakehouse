@@ -15,7 +15,7 @@ Airflow runs on the host, in the project virtual environment, with its own home 
 | `~/airflow-lakehouse/airflow.db` | Airflow metadata (SQLite). Not the pipeline's data. |
 | `~/airflow-lakehouse/env.sh` | Environment variables for this Airflow instance |
 | `~/airflow-lakehouse/dags/` | Symlink to the project DAG |
-| `data/state/state.db` (in repo) | Pipeline watermarks and run history. Separate from Airflow. |
+| `Postgres database` (in repo) | Pipeline watermarks and run history. Separate from Airflow. |
 
 Airflow's database stores only scheduling state. Watermarks, Bronze, and Silver data stay in the project.
 
@@ -182,9 +182,8 @@ The DAG has `schedule=None`, so it runs only when triggered.
 After a successful run:
 
 ```bash
-DB=$(python -c "from config.settings import STATE_DB_PATH; print(STATE_DB_PATH)")
-sqlite3 "$DB" "SELECT entity, status, rows_in, rows_out, finished_at FROM runs ORDER BY started_at DESC LIMIT 6;"
-sqlite3 "$DB" "SELECT entity, last_modified FROM watermarks;"
+psql -h 127.0.0.1 -U lakehouse -d lakehouse -c "SELECT entity, status, rows_in, rows_out, finished_at FROM runs ORDER BY started_at DESC LIMIT 6;"
+psql -h 127.0.0.1 -U lakehouse -d lakehouse -c "SELECT source, last_modified FROM ingestion_watermarks;"
 ```
 
 - Latest run for each entity should show `success`.
@@ -249,5 +248,5 @@ airflow db reset --yes
 
 - Scheduling (`@daily`). Set `schedule` in the DAG once manual runs are reliable.
 - Docker-based Airflow. Kafka advertises `127.0.0.1`, which a container cannot reach, so Airflow runs on the host.
-- Postgres as the metadata database. SQLite is enough for this single-user demo.
+- Postgres as the metadata database.
 - Splitting `ingest` into HF and OSV tasks. Planned as a later improvement.

@@ -224,7 +224,6 @@ clean:
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
 
 # Removes Silver Delta tables so the build can be tested from scratch.
-# Does not touch Bronze or state.db.
 clean-silver:
 	rm -rf data/silver
 

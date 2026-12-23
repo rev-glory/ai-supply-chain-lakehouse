@@ -26,30 +26,16 @@ def _require_aware(value):
 
 
 def get_watermark(entity):
-    """Return the stored watermark for a source.
-
-    Args:
-        entity: Source name, for example "hf_models".
-
-    Returns:
-        A timezone-aware datetime, or None if no watermark is stored.
-    """
+    """Return the stored ingestion watermark for a source, or None."""
     with db.transaction() as conn:
         row = conn.execute(
-            "SELECT last_modified FROM watermarks WHERE entity = %s", (entity,)
+            "SELECT last_modified FROM ingestion_watermarks WHERE source = %s", (entity,)
         ).fetchone()
     return row[0] if row else None
 
 
 def set_watermark(entity, value):
-    """Store a watermark for a source. Never moves it backwards.
-
-    The comparison happens inside the same statement as the write, so concurrent
-    runs cannot move it backwards.
-
-    Args:
-        entity: Source name.
-        value: Timezone-aware datetime for the new watermark.
+    """Store an ingestion watermark. Never moves it backwards.
 
     Raises:
         ValueError: If value has no timezone.
@@ -58,12 +44,12 @@ def set_watermark(entity, value):
     with db.transaction() as conn:
         conn.execute(
             """
-            INSERT INTO watermarks (entity, last_modified, updated_at)
+            INSERT INTO ingestion_watermarks (source, last_modified, updated_at)
             VALUES (%s, %s, now())
-            ON CONFLICT (entity) DO UPDATE SET
+            ON CONFLICT (source) DO UPDATE SET
                 last_modified = EXCLUDED.last_modified,
                 updated_at    = now()
-            WHERE watermarks.last_modified < EXCLUDED.last_modified
+            WHERE ingestion_watermarks.last_modified < EXCLUDED.last_modified
             """,
             (entity, value),
         )
@@ -258,3 +244,82 @@ def record_gold_run(run_id, started, finished, status, stage, failed_checks, det
             """,
             (run_id, started, finished, status, stage, failed_checks, detail),
         )
+
+def get_silver_watermark(table_name):
+    """Return the Bronze Delta version last processed for a Silver table, or None."""
+    with db.transaction() as conn:
+        row = conn.execute(
+            "SELECT bronze_version FROM silver_watermarks WHERE table_name = %s", (table_name,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def set_silver_watermark(table_name, bronze_version, run_id):
+    """Store the Bronze version processed by a Silver table. Never moves it backwards."""
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO silver_watermarks (table_name, bronze_version, run_id, updated_at)
+            VALUES (%s, %s, %s, now())
+            ON CONFLICT (table_name) DO UPDATE SET
+                bronze_version = EXCLUDED.bronze_version,
+                run_id         = EXCLUDED.run_id,
+                updated_at     = now()
+            WHERE silver_watermarks.bronze_version < EXCLUDED.bronze_version
+            """,
+            (table_name, bronze_version, run_id),
+        )
+
+
+def get_gold_watermark(table_name):
+    """Return the Silver Delta version last promoted for a Gold table, or None."""
+    with db.transaction() as conn:
+        row = conn.execute(
+            "SELECT silver_version FROM gold_watermarks WHERE table_name = %s", (table_name,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def set_gold_watermark(table_name, silver_version, run_id):
+    """Store the Silver version promoted into a Gold table. Never moves it backwards."""
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO gold_watermarks (table_name, silver_version, run_id, updated_at)
+            VALUES (%s, %s, %s, now())
+            ON CONFLICT (table_name) DO UPDATE SET
+                silver_version = EXCLUDED.silver_version,
+                run_id         = EXCLUDED.run_id,
+                updated_at     = now()
+            WHERE gold_watermarks.silver_version < EXCLUDED.silver_version
+            """,
+            (table_name, silver_version, run_id),
+        )
+
+
+def record_run_metric(run_id, layer, status, *, dag_id=None, task_id=None, source=None,
+                      started_at=None, finished_at=None, rows_in=None, rows_out=None,
+                      rows_rejected=None, changed_keys=None, bytes_written=None,
+                      rate_limit_events=None, error_message=None):
+    """Write one row to run_metrics (v4 section 11.1)."""
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO run_metrics
+                (run_id, dag_id, task_id, source, layer, started_at, finished_at,
+                 rows_in, rows_out, rows_rejected, changed_keys, bytes_written,
+                 rate_limit_events, status, error_message)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (run_id, dag_id, task_id, source, layer, started_at, finished_at,
+             rows_in, rows_out, rows_rejected, changed_keys, bytes_written,
+             rate_limit_events, status, error_message),
+        )
+
+def read_rejects(source_table):
+    """Return all rejected_records rows for one source as (source_key, detail, reason) tuples."""
+    with db.transaction() as conn:
+        return conn.execute(
+            "SELECT source_key, detail, reason FROM rejected_records WHERE source_table = %s",
+            (source_table,),
+        ).fetchall()

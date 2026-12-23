@@ -1,7 +1,7 @@
 # File: scripts/checks/check_silver_model_lineage_edges.py
 # Purpose: Checks silver.model_lineage_edges against an independent recomputation from raw Bronze tags, and against the rejected_records table. Prints PASS or FAIL per check and exits non-zero on failure.
 # Contents: Path constants and allowed-value sets, record(), build_spark(), newest_bronze_tags(), classify_tag(), recompute(), silver_edge_set(), silver_reject_set(), one check_* function per rule, check_reject_store(), main().
-# Depends on: delta, pyspark.sql, config.settings (STATE_DB_PATH), data/bronze/hf_models, data/silver/models and data/silver/model_lineage_edges, and the rejected_records table in the state database.
+# Depends on: delta, pyspark.sql, data/bronze/hf_models, data/silver/models and data/silver/model_lineage_edges, and the rejected_records table in the state database.
 # Used by: The Makefile target silver-check-lineage, which is part of silver-check.
 
 """
@@ -17,14 +17,13 @@ import gzip
 import json
 import os
 import re
-import sqlite3
 import sys
 
 from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from config.settings import STATE_DB_PATH
+from ingestion.state_store import read_rejects
 
 # Bronze source for model records.
 BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
@@ -294,11 +293,7 @@ def check_reject_store(expected_rejects):
     Args:
         expected_rejects: Set from recompute(), of (child, raw_tag, reason) tuples.
     """
-    with sqlite3.connect(STATE_DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT source_key, detail, reason FROM rejected_records WHERE source_table = ?",
-            (SOURCE_TABLE,),
-        ).fetchall()
+    rows = read_rejects(SOURCE_TABLE)
 
     # Lowercase the stored child so it matches the recomputed (lowercase) keys.
     stored = {(child.lower(), tag, reason) for child, tag, reason in rows}
@@ -318,7 +313,6 @@ def check_reject_store(expected_rejects):
     reasons = {reason for _, _, reason in stored}
     record("reject reasons are in the allowed set", reasons <= ALLOWED_REASONS,
            f"seen: {sorted(reasons)}")
-
 
 def main():
     """Run every check against the current Silver table, print the totals, and exit.

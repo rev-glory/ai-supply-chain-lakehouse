@@ -62,15 +62,6 @@ class BrokenSession:
         return FakeResponse(500)
 
 
-# The env fixture is now provided by tests/conftest.py (or tests/conftest_state.py),
-# so this copy is commented out. Remove it once the shared fixture is confirmed to load.
-# @pytest.fixture
-# def env(tmp_path, monkeypatch):
-#     monkeypatch.setattr(state_store, "DATABASE_PATH", str(tmp_path / "state.db"))
-#     state_store.connect()
-#     return tmp_path
-
-
 def utc(*args):
     """Build a timezone-aware UTC datetime from the same arguments as datetime()."""
     return datetime(*args, tzinfo=UTC)
