@@ -13,7 +13,8 @@ SAMPLE_REPOS ?= 5
 SAMPLE_LINEAGE_BUDGET ?= 300
 
 # Targets that do not create a file with the same name.
-.PHONY: help up down topics ingest-sample ingest test-unit test-spark lint check \
+.PHONY: help up down topics bootstrap bootstrap-storage bootstrap-state run run-counts \
+        ingest-sample ingest test-unit test-spark lint check \
         consume consume-replay reconcile \
         silver silver-models silver-models-events silver-models-full \
         silver-licenses silver-lineage \
@@ -58,6 +59,9 @@ help:
 	@echo "  clean                 Remove temp and cache folders"
 	@echo "  clean-silver          Remove Silver Delta tables (Bronze and state are kept)"
 	@echo "  clean-gold            Remove Gold tables and reports (Silver, Bronze and state are kept)"
+	@echo "  bootstrap             Bucket, Kafka topics, and state tables (after make up)"
+	@echo "  run                   Models ingestion, Silver models build, and spot check"
+	@echo "  run-counts            Print run and row counts as JSON for comparing two runs"
 	@echo "  bootstrap-osv         One-time OSV all.zip load (publishes events, then sets the watermark)"
 	@echo "  bootstrap-osv-force   Run the OSV bootstrap again"
 
@@ -71,9 +75,16 @@ up: dirs
 down:
 	-docker compose -f docker-compose.yml -f docker-compose.s3.yml down
 
-# Create the bucket in MinIO. Safe to rerun.
-bootstrap:
+# Full first-time setup. Requires `make up` first. Safe to rerun.
+bootstrap: bootstrap-storage topics bootstrap-state
+
+# Create the lakehouse bucket on SeaweedFS.
+bootstrap-storage:
 	python -m scripts.bootstrap_storage
+
+# Create the Postgres state tables.
+bootstrap-state:
+	python -m scripts.bootstrap_state
 
 # One-time OSV bootstrap. Requires Kafka to be running.
 bootstrap-osv:
@@ -97,6 +108,21 @@ ingest-sample:
 # Full catalog run. Long-running; intended for the final demo only.
 ingest:
 	python -m ingestion.ingest_catalog
+
+# Models-only pipeline: models ingestion, then the Silver models build, then its spot check.
+# Override the ingestion flags for a small run, e.g.:
+#   make run RUN_ARGS="--max-pages 3 --max-repos 5"
+RUN_ARGS ?= --entities models --skip-osv --lineage-budget 0
+
+run: dirs
+	python -m ingestion.ingest_catalog $(RUN_ARGS)
+	$(MAKE) silver-models
+	$(MAKE) silver-check-models
+
+# Print counts for comparing two runs: recent runs, Bronze rows, Silver rows.
+# Usage: make run-counts > data/temp/run1.json, then diff against a second run.
+run-counts:
+	python -m scripts.checks.run_counts
 
 # Unit tests. Pure Python, no Spark, no network.
 test-unit:

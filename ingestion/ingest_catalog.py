@@ -435,6 +435,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-pages", type=int, default=None)
     parser.add_argument("--max-repos", type=int, default=None)
+    parser.add_argument("--entities", choices=["models", "datasets", "both"], default="both",
+                    help="Which Hugging Face catalogs to ingest.")
     parser.add_argument("--skip-osv", action="store_true")
     parser.add_argument("--force-osv-bootstrap", action="store_true")
     parser.add_argument("--lineage-budget", type=int, default=LINEAGE_FETCH_BUDGET, help="Maximum parent fetches for lineage this run. 0 skips lineage.")
@@ -449,7 +451,8 @@ def main():
 
     log.info("hf auth", extra={"authenticated": bool(HF_TOKEN)})
 
-    for entity in (MODELS, DATASETS):
+    selected = {"models": [MODELS], "datasets": [DATASETS], "both": [MODELS, DATASETS]}[args.entities]
+    for entity in selected:
         run_entity(hf_session, entity, BRONZE_ROOT, max_pages=args.max_pages, max_repos=args.max_repos, producer=producer)
 
     if args.lineage_budget > 0:
