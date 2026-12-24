@@ -72,3 +72,9 @@ BRONZE_DELTA_ROOT = os.environ.get("BRONZE_DELTA_ROOT", "s3://lakehouse/bronze")
 # Retention for Bronze Delta, in days. Must exceed the slowest downstream lag (v4 section 5.4).
 DELTA_RETENTION_DAYS = _int("DELTA_RETENTION_DAYS", 14)
 # Hash-based change detection looks back this many days for the latest stored hash per key.
+
+# Silver Delta root on the object store.
+SILVER_DELTA_ROOT = os.environ.get("SILVER_DELTA_ROOT", "s3a://lakehouse/silver")
+
+# Bronze Delta root as Spark sees it. Spark uses s3a://, delta-rs uses s3://.
+BRONZE_SPARK_ROOT = os.environ.get("BRONZE_SPARK_ROOT", "s3a://lakehouse/bronze")

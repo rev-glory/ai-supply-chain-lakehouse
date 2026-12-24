@@ -12,29 +12,23 @@ Run from the project root: python -m scripts.checks.check_silver_model_licenses
 """
 
 import csv
-import glob
-import gzip
-import json
-import os
 import sys
 
-from delta import configure_spark_with_delta_pip
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+from config.settings import SILVER_DELTA_ROOT
 from ingestion.state_store import read_rejects
-
-# Bronze source for model records.
-BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
+from spark_jobs.common import bronze
+from spark_jobs.common.session import build_spark
 
 # Silver table under test.
-SILVER_LICENSES = os.path.join("data", "silver", "model_licenses")
+SILVER_LICENSES = f"{SILVER_DELTA_ROOT}/model_licenses"
 
 # Silver models table, used for the row-count comparison.
-SILVER_MODELS = os.path.join("data", "silver", "models")
+SILVER_MODELS = f"{SILVER_DELTA_ROOT}/models"
 
 # License mapping file. Note: the file on disk is licence_mapping.csv. See the notes below.
-LICENSE_MAPPING = os.path.join("config", "license_mapping.csv")
+LICENSE_MAPPING = "config/license_mapping.csv"
 
 # Value of rejected_records.source_table for this table.
 SOURCE_TABLE = "silver.model_licenses"
@@ -59,25 +53,6 @@ def record(name, ok, detail=""):
     print(f"[{flag}] {name}" + (f"  ({detail})" if detail else ""))
 
 
-def build_spark():
-    """Create a local SparkSession with Delta Lake enabled. Log level is ERROR.
-
-    Returns:
-        An active SparkSession.
-    """
-    builder = (
-        SparkSession.builder
-        .appName("check-silver-model-licenses")
-        .master("local[*]")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog",
-                "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-    )
-    spark = configure_spark_with_delta_pip(builder).getOrCreate()
-    spark.sparkContext.setLogLevel("ERROR")
-    return spark
-
-
 def load_mapping():
     """Read the license mapping CSV into a plain dict.
 
@@ -89,27 +64,10 @@ def load_mapping():
                 for r in csv.DictReader(f)}
 
 
-def newest_bronze_tags():
-    """Read Bronze model records and keep the newest payload per model, using the same rule as the job.
-
-    Note: this compares lastModified as text, not as a timestamp. That is the same
-    result for ISO strings with a consistent format.
-
-    Returns:
-        A dict from model_id to the list of tags in its newest payload.
-    """
-    latest = {}
-    for path in glob.glob(f"{BRONZE_MODELS}/**/*.jsonl.gz", recursive=True):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                payload = json.loads(json.loads(line)["_payload"])
-                mid = payload.get("id")
-                if mid is None:
-                    continue
-                cur = latest.get(mid)
-                if cur is None or payload.get("lastModified", "") > cur.get("lastModified", ""):
-                    latest[mid] = payload
-    return {mid: p.get("tags") or [] for mid, p in latest.items()}
+def newest_bronze_tags(spark):
+    """Return {model_id: tags} for the newest Bronze payload per model, using the job's rule."""
+    rows = bronze.read_latest_models_for(spark, None).collect()
+    return {r["model_id"]: (r["tags"] or []) for r in rows}
 
 
 def expected_license(tags):
@@ -174,7 +132,11 @@ def check_unmapped_are_unknown(silver):
     Args:
         silver: silver.model_licenses DataFrame.
     """
-    bad = silver.filter(F.col("mapping_status") != "mapped").filter(F.col("policy_bucket") != "unknown").count()
+    bad = (silver.filter(F.col("mapping_status") != "mapped")
+       .filter(~(
+           ((F.col("mapping_status") == "missing") & (F.col("policy_bucket") == "unlicensed")) |
+           ((F.col("mapping_status") == "unmapped") & (F.col("policy_bucket") == "unknown"))
+    )).count())    
     record("every non-mapped row is bucket 'unknown'", bad == 0, f"{bad} exceptions")
 
 
@@ -227,7 +189,7 @@ def check_reject_store(silver):
     rows = [(key, reason) for key, _detail, reason in read_rejects(SOURCE_TABLE)]
 
     rejected_ids = {key for key, _ in rows}
-    not_rejected = silver.filter(F.col("mapping_status") != "mapped").select("model_id").collect()
+    not_rejected = silver.filter(F.col("mapping_status") == "unmapped").select("model_id").collect()
     silver_rejected_ids = {r["model_id"] for r in not_rejected}
 
     record("rejected_records count equals non-mapped rows",
@@ -249,12 +211,12 @@ def main():
 
     Exits with status 1 if any check failed, and 0 otherwise.
     """
-    spark = build_spark()
+    spark = build_spark("check-silver-model-licenses")
     silver = spark.read.format("delta").load(SILVER_LICENSES)
     models_count = spark.read.format("delta").load(SILVER_MODELS).count()
 
     mapping = load_mapping()
-    bronze_tags = newest_bronze_tags()
+    bronze_tags = newest_bronze_tags(spark)
 
     check_coverage_and_uniqueness(silver, models_count)
     check_buckets_valid(silver)

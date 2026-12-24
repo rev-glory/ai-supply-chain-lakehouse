@@ -12,27 +12,22 @@ Prints PASS/FAIL per check and exits non-zero on failure.
 Run from the project root: python -m scripts.checks.check_silver_model_lineage_edges
 """
 
-import glob
-import gzip
-import json
-import os
 import re
 import sys
 
-from delta import configure_spark_with_delta_pip
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+from config.settings import SILVER_DELTA_ROOT
 from ingestion.state_store import read_rejects
+from spark_jobs.common import bronze
+from spark_jobs.common.session import build_spark
 
-# Bronze source for model records.
-BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
 
 # Silver models table, used for the set of known model IDs.
-SILVER_MODELS = os.path.join("data", "silver", "models")
+SILVER_MODELS = f"{SILVER_DELTA_ROOT}/models"
 
 # Silver table under test.
-SILVER_EDGES = os.path.join("data", "silver", "model_lineage_edges")
+SILVER_EDGES = f"{SILVER_DELTA_ROOT}/model_lineage_edges"
 
 # Value of rejected_records.source_table for this table.
 SOURCE_TABLE = "silver.model_lineage_edges"
@@ -67,49 +62,10 @@ def record(name, ok, detail=""):
     print(f"[{flag}] {name}" + (f"  ({detail})" if detail else ""))
 
 
-def build_spark():
-    """Create a local SparkSession with Delta Lake enabled. Log level is ERROR.
-
-    Returns:
-        An active SparkSession.
-    """
-    builder = (
-        SparkSession.builder
-        .appName("check-silver-lineage-edges")
-        .master("local[*]")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog",
-                "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-    )
-    spark = configure_spark_with_delta_pip(builder).getOrCreate()
-    spark.sparkContext.setLogLevel("ERROR")
-    return spark
-
-
-def newest_bronze_tags():
-    """Read Bronze model records and keep the newest payload per model.
-
-    Uses the same rule as the job, comparing lastModified as text. IDs are lowercased
-    and trimmed.
-
-    Returns:
-        A dict from lowercased model_id to the list of tags in its newest payload.
-    """
-    latest = {}
-    for path in glob.glob(f"{BRONZE_MODELS}/**/*.jsonl.gz", recursive=True):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                payload = json.loads(json.loads(line)["_payload"])
-                mid = payload.get("id")
-                if not mid:
-                    continue
-                cur = latest.get(mid)
-                if cur is None or payload.get("lastModified", "") > cur.get("lastModified", ""):
-                    latest[mid] = payload
-    return {
-        mid.strip().lower(): (p.get("tags") or [])
-        for mid, p in latest.items()
-    }
+def newest_bronze_tags(spark):
+    """Return {lowercased model_id: tags} for the newest Bronze payload per model."""
+    rows = bronze.read_latest_models_for(spark, None).collect()
+    return {r["model_id"].strip().lower(): (r["tags"] or []) for r in rows}
 
 
 def classify_tag(child, tag, known_ids):
@@ -170,34 +126,34 @@ def recompute(bronze_tags, known_ids):
     return valid, rejects
 
 
-def silver_edge_set(edges_df):
-    """Return the Silver edges as lowercased tuples, for comparison with the recomputed set.
+# def silver_edge_set(edges_df):
+#     """Return the Silver edges as lowercased tuples, for comparison with the recomputed set.
 
-    Args:
-        edges_df: silver.model_lineage_edges DataFrame.
+#     Args:
+#         edges_df: silver.model_lineage_edges DataFrame.
 
-    Returns:
-        A set of (child, parent, relation) tuples. Not called by main(), kept for reuse.
-    """
-    return {
-        (r.child_id.lower(), r.parent_id.lower(), r.relation_type)
-        for r in edges_df.select("child_id", "parent_id", "relation_type").collect()
-    }
+#     Returns:
+#         A set of (child, parent, relation) tuples. Not called by main(), kept for reuse.
+#     """
+#     return {
+#         (r.child_id.lower(), r.parent_id.lower(), r.relation_type)
+#         for r in edges_df.select("child_id", "parent_id", "relation_type").collect()
+#     }
 
 
-def silver_reject_set(rejects_df):
-    """Return a set of (child, raw_tag, reason) tuples from a rejects DataFrame.
+# def silver_reject_set(rejects_df):
+#     """Return a set of (child, raw_tag, reason) tuples from a rejects DataFrame.
 
-    Args:
-        rejects_df: DataFrame with child_id, raw_tag, and reason columns.
+#     Args:
+#         rejects_df: DataFrame with child_id, raw_tag, and reason columns.
 
-    Returns:
-        A set of tuples with the child ID lowercased. Not called by main(), kept for reuse.
-    """
-    return {
-        (r.child_id.lower(), r.raw_tag, r.reason)
-        for r in rejects_df.select("child_id", "raw_tag", "reason").collect()
-    }
+#     Returns:
+#         A set of tuples with the child ID lowercased. Not called by main(), kept for reuse.
+#     """
+#     return {
+#         (r.child_id.lower(), r.raw_tag, r.reason)
+#         for r in rejects_df.select("child_id", "raw_tag", "reason").collect()
+#     }
 
 
 def check_no_duplicates(edges):
@@ -319,7 +275,7 @@ def main():
 
     Exits with status 1 if any check failed, and 0 otherwise.
     """
-    spark = build_spark()
+    spark = build_spark("check-silver-lineage-edges")
 
     edges = spark.read.format("delta").load(SILVER_EDGES)
     known = (
@@ -329,7 +285,7 @@ def main():
     )
     known_ids = {r["known_id"] for r in known.collect()}
 
-    bronze_tags = newest_bronze_tags()
+    bronze_tags = newest_bronze_tags(spark)
     expected_valid, expected_rejects = recompute(bronze_tags, known_ids)
 
     check_no_duplicates(edges)

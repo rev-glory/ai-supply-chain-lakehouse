@@ -1,71 +1,50 @@
 # File: spark_jobs/silver_model_lineage_edges.py
-# Purpose: Builds the Silver model_lineage_edges table from the newest Bronze payload per model. Extracts base_model and dataset tags as edges, validates them, and records rejects.
-# Contents: Constants (paths, regex patterns), known_model_ids(), extract_edges(), canonical_map(), canonicalize(), validate(), split_valid_and_rejects(), write_merge(), write_rejects(), verify(), main().
-# Depends on: delta (DeltaTable), pyspark.sql.functions, ingestion.state_store (replace_rejects), spark_jobs.silver_model_licenses (build_spark, read_latest_models), and data/silver/models.
-# Used by: The Makefile target silver-lineage, the Airflow DAG, scripts/checks/check_silver_model_lineage_edges.py, and gold_tables.py (which reads its output).
+# Purpose: Builds silver.model_lineage_edges incrementally. Recomputes edges for changed children from the current Bronze state, validates them against silver.models, and records rejects.
+# Contents: Constants, extract_edges(), canonical_map(), canonicalize(), validate(), split_valid_and_rejects(), write_merge(), write_rejects(), verify(), run_incremental(), rebuild(), main().
+# Depends on: spark_jobs.common (session, cdf, delta_utils, bronze), ingestion.state_store, silver.models on S3.
+# Used by: make silver-lineage (incremental), make silver-lineage-rebuild (validation), the Silver DAG.
 
 """
 Silver: model_lineage_edges.
 
-Builds edges from the newest Bronze payload per model:
-- base_model:<relation>:<parent>  -> relation finetune, quantized, adapter, or merge
-- base_model:<parent>             -> relation base
-- dataset:<id>                    -> relation dataset (model to dataset)
+Edges come from the newest Bronze row per model:
+- base_model:<relation>:<parent>  -> finetune, quantized, adapter, merge
+- base_model:<parent>             -> base
+- dataset:<id>                    -> dataset
 
-arxiv: tags are not included in this version.
+Validation (rejects go to rejected_records, not the table):
+- malformed_tag, self_reference, child_not_in_models, parent_not_in_sample.
+Dataset parents are not checked against models.
 
-Validation (invalid edges go to rejected_records, not the table):
-- malformed_tag:  no parent id after the prefix
-- self_reference: a model lists itself as its parent
-- parent_not_in_sample:  a model parent that is not in silver.models
-                  (dataset parents are not checked, since there is no silver.datasets yet)
-
-IDs are lowercased, as the spec requires. silver.models must be built first,
-because the orphan check reads it.
-
-Valid edges are MERGEd on (child_id, parent_id, relation_type). Edges that no
-longer appear in the latest Bronze data are deleted.
-
-Run from the project root: python -m spark_jobs.silver_model_lineage_edges
+Incremental scope: a run recomputes edges only for children that changed in Bronze,
+plus children whose model parent has left silver.models. The MERGE deletes only
+edges of those in-scope children, so unchanged children are never touched.
 """
 
-import os
+import argparse
 from datetime import UTC, datetime
+from uuid import uuid4
 
-from delta import DeltaTable
 from pyspark.sql import functions as F
 
-from ingestion.state_store import replace_rejects
-from spark_jobs.silver_model_licenses import build_spark, read_latest_models
+from config.settings import SILVER_DELTA_ROOT
+from ingestion import state_store
+from spark_jobs.common import bronze, cdf, delta_utils
+from spark_jobs.common.session import build_spark
 
-# Silver models table. Source of valid model IDs and their casing.
-SILVER_MODELS = os.path.join("data", "silver", "models")
-
-# Output Delta table for this module.
-SILVER_EDGES = os.path.join("data", "silver", "model_lineage_edges")
-
-# Value written to rejected_records.source_table.
+BRONZE_TABLE = bronze.BRONZE_MODELS_TABLE
+SILVER_MODELS = f"{SILVER_DELTA_ROOT}/models"
+SILVER_EDGES = f"{SILVER_DELTA_ROOT}/model_lineage_edges"
+SILVER_NAME = "silver.model_lineage_edges"
 SOURCE_TABLE = "silver.model_lineage_edges"
 
-# Matches a base_model tag that has a relation prefix, and captures the relation.
 RELATION_PATTERN = r"^base_model:(finetune|quantized|adapter|merge):"
-
-# Matches the whole prefix of a base_model tag, with or without a relation.
 BASE_PREFIX_PATTERN = r"^base_model:(?:(?:finetune|quantized|adapter|merge):)?"
-
-# Matches the dataset prefix.
 DATASET_PREFIX_PATTERN = r"^dataset:"
 
 
 def known_model_ids(spark):
-    """Return the set of model IDs in silver.models, lowercased and trimmed.
-
-    Args:
-        spark: Active SparkSession.
-
-    Returns:
-        A DataFrame with one column, known_id.
-    """
+    """Return silver.models IDs, lowercased and trimmed, as a one-column DataFrame."""
     return (
         spark.read.format("delta").load(SILVER_MODELS)
         .select(F.lower(F.trim("model_id")).alias("known_id"))
@@ -74,22 +53,11 @@ def known_model_ids(spark):
 
 
 def extract_edges(models):
-    """Turn each lineage or dataset tag into one edge row.
-
-    Explodes the tags array, then splits each tag into child, parent, and relation type.
-
-    Args:
-        models: Output of read_latest_models(): one row per model with a tags array.
-
-    Returns:
-        A DataFrame with child_id, parent_id, relation_type, raw_tag, and last_modified.
-        IDs are lowercased. Tags that are neither base_model nor dataset are dropped.
-    """
+    """Turn each lineage or dataset tag into one edge row. IDs are lowercased."""
     tag = F.col("tag")
     is_base = tag.startswith("base_model:")
     is_dataset = tag.startswith("dataset:")
 
-    # A base_model tag with a relation keeps it. Without one, the relation is "base".
     relation = (
         F.when(
             is_base & (F.regexp_extract(tag, RELATION_PATTERN, 1) != ""),
@@ -98,17 +66,12 @@ def extract_edges(models):
         .when(is_base, F.lit("base"))
         .when(is_dataset, F.lit("dataset"))
     )
-
-    # The parent is the tag with its prefix removed.
     parent_raw = (
         F.when(is_base, F.regexp_replace(tag, BASE_PREFIX_PATTERN, ""))
         .when(is_dataset, F.regexp_replace(tag, DATASET_PREFIX_PATTERN, ""))
     )
 
-    exploded = models.select(
-        "model_id", "last_modified", F.explode("tags").alias("tag")
-    )
-
+    exploded = models.select("model_id", "last_modified", F.explode("tags").alias("tag"))
     return (
         exploded
         .filter(is_base | is_dataset)
@@ -123,14 +86,7 @@ def extract_edges(models):
 
 
 def canonical_map(spark):
-    """Map each lowercased model ID to the casing used in silver.models.
-
-    Args:
-        spark: Active SparkSession.
-
-    Returns:
-        A DataFrame with lower_id and canonical_id, one row per lower_id.
-    """
+    """Map each lowercased model ID to the casing used in silver.models."""
     return (
         spark.read.format("delta").load(SILVER_MODELS)
         .select(
@@ -142,27 +98,9 @@ def canonical_map(spark):
 
 
 def canonicalize(edges, canon):
-    """Replace child_id and parent_id with the silver.models casing where a match exists.
-
-    Parents of dataset edges are left alone: they point at datasets, not models.
-    Unmatched IDs keep their lowercase form, and validate() rejects them.
-
-    Args:
-        edges: Output of extract_edges().
-        canon: Output of canonical_map().
-
-    Returns:
-        The edges DataFrame with canonical casing applied where possible.
-    """
-    child_map = canon.select(
-        F.col("lower_id").alias("c_lower"),
-        F.col("canonical_id").alias("child_canon"),
-    )
-    parent_map = canon.select(
-        F.col("lower_id").alias("p_lower"),
-        F.col("canonical_id").alias("parent_canon"),
-    )
-
+    """Replace child and model-parent IDs with silver.models casing where a match exists."""
+    child_map = canon.select(F.col("lower_id").alias("c_lower"), F.col("canonical_id").alias("child_canon"))
+    parent_map = canon.select(F.col("lower_id").alias("p_lower"), F.col("canonical_id").alias("parent_canon"))
     return (
         edges
         .join(child_map, F.col("child_id") == F.col("c_lower"), "left")
@@ -178,182 +116,167 @@ def canonicalize(edges, canon):
 
 
 def validate(edges, known):
-    """Attach a reject_reason to each edge. A null reason means the edge is valid.
-
-    Checks run in this order, and the first failure wins:
-        malformed_tag, self_reference, child_not_in_models, parent_not_in_sample.
-    Dataset parents are not checked against models. Lookups are case-insensitive.
-
-    Args:
-        edges: Output of canonicalize().
-        known: Output of known_model_ids().
-
-    Returns:
-        The edges DataFrame with a reject_reason column added.
-    """
+    """Attach reject_reason. Null means valid. First failing check wins."""
     known_child = known.select(F.col("known_id").alias("child_known"))
-
     joined = (
         edges
         .join(known, F.lower(F.col("parent_id")) == F.col("known_id"), "left")
         .join(known_child, F.lower(F.col("child_id")) == F.col("child_known"), "left")
     )
-
     reason = (
-        F.when(
-            F.col("parent_id").isNull() | (F.trim(F.col("parent_id")) == ""),
-            F.lit("malformed_tag"),
-        )
-        .when(
-            F.lower(F.col("child_id")) == F.lower(F.col("parent_id")),
-            F.lit("self_reference"),
-        )
+        F.when(F.col("parent_id").isNull() | (F.trim(F.col("parent_id")) == ""), F.lit("malformed_tag"))
+        .when(F.lower(F.col("child_id")) == F.lower(F.col("parent_id")), F.lit("self_reference"))
         .when(F.col("child_known").isNull(), F.lit("child_not_in_models"))
-        .when(
-            (F.col("relation_type") != "dataset") & F.col("known_id").isNull(),
-            F.lit("parent_not_in_sample"),
-        )
+        .when((F.col("relation_type") != "dataset") & F.col("known_id").isNull(), F.lit("parent_not_in_sample"))
     )
-
-    return (
-        joined
-        .withColumn("reject_reason", reason)
-        .drop("known_id", "child_known")
-    )
+    return joined.withColumn("reject_reason", reason).drop("known_id", "child_known")
 
 
 def split_valid_and_rejects(checked):
-    """Separate valid edges from rejected ones, and remove duplicates within each.
-
-    Args:
-        checked: Output of validate().
-
-    Returns:
-        A tuple (valid, rejects). valid has child_id, parent_id, relation_type, and
-        last_modified. rejects has child_id, raw_tag, and reject_reason.
-    """
+    """Return (valid, rejects), deduplicated within each."""
     valid = (
-        checked
-        .filter(F.col("reject_reason").isNull())
+        checked.filter(F.col("reject_reason").isNull())
         .select("child_id", "parent_id", "relation_type", "last_modified")
         .dropDuplicates(["child_id", "parent_id", "relation_type"])
     )
-
     rejects = (
-        checked
-        .filter(F.col("reject_reason").isNotNull())
+        checked.filter(F.col("reject_reason").isNotNull())
         .select("child_id", "raw_tag", "reject_reason")
         .dropDuplicates(["child_id", "raw_tag", "reject_reason"])
     )
     return valid, rejects
 
 
-def write_merge(spark, df):
-    """Write the valid edges to the Silver table, merging on the full edge key.
-
-    Updates matching rows, inserts new ones, and deletes any row that is no longer in the
-    valid set, so removed tags disappear from Silver.
+def write_merge(spark, valid, scope_children):
+    """Merge valid edges. Delete only edges whose child is in scope_children.
 
     Args:
         spark: Active SparkSession.
-        df: Output of split_valid_and_rejects(), valid part.
+        valid: Valid edges for the in-scope children.
+        scope_children: DataFrame with one column, child_id, listing the in-scope children.
     """
-    if DeltaTable.isDeltaTable(spark, SILVER_EDGES):
-        (
-            DeltaTable.forPath(spark, SILVER_EDGES).alias("t")
-            .merge(
-                df.alias("s"),
-                "t.child_id = s.child_id "
-                "AND t.parent_id = s.parent_id "
-                "AND t.relation_type = s.relation_type",
-            )
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .whenNotMatchedBySourceDelete()
-            .execute()
-        )
-    else:
-        df.write.format("delta").mode("overwrite").save(SILVER_EDGES)
+    delta_utils.create_if_missing(spark, SILVER_EDGES, valid)
+    delta_utils.merge_scoped(
+        spark, SILVER_EDGES, valid,
+        key_cols=["child_id", "parent_id", "relation_type"],
+        scope_df=scope_children, scope_col="child_id",
+    )
 
 
 def write_rejects(rejects, run_id):
-    """Replace this table's rows in rejected_records with the current run's rejects.
+    """Replace rejected_records for this source with the current rejects.
 
-    Args:
-        rejects: Output of split_valid_and_rejects(), rejects part.
-        run_id: Run identifier written to each reject row.
-
-    Returns:
-        The number of reject rows written.
+    Each element is (source_key, stage, reason, detail), with detail as the raw tag.
     """
     rows = [
         (r["child_id"], "lineage_validate", r["reject_reason"], r["raw_tag"])
         for r in rejects.collect()
     ]
-    # Each element is (source_key, stage, reason, detail).
-    # replace_rejects deletes this source's earlier rows in the same transaction.
-    return replace_rejects(SOURCE_TABLE, run_id, rows)
+    return state_store.replace_rejects(SOURCE_TABLE, run_id, rows)
+
+
+def changed_children(spark, changes, known):
+    """Return the child IDs in scope for an incremental run.
+
+    Scope is the union of:
+      1. children whose model changed in Bronze (from CDF), and
+      2. children that already have an edge to a parent no longer in silver.models,
+         so their parent_not_in_sample reject is recomputed.
+    """
+    from_cdf = bronze.read_changed_model_ids(changes)
+    if from_cdf is None:
+        from_cdf = spark.createDataFrame([], "model_id string")
+    from_cdf = from_cdf.select(F.lower(F.trim("model_id")).alias("child_id"))
+
+    existing = spark.read.format("delta").load(SILVER_EDGES).select("child_id", "parent_id", "relation_type")
+    lost_parent = (
+        existing.filter(F.col("relation_type") != "dataset")
+        .join(known.select(F.col("known_id").alias("parent_id")), on="parent_id", how="left_anti")
+        .select("child_id")
+    )
+    return from_cdf.union(lost_parent).distinct()
+
+
+def _edges_for(spark, child_ids):
+    """Recompute edges and validation for the given children, from the current Bronze state."""
+    models = bronze.read_latest_models_for(spark, child_ids.withColumnRenamed("child_id", "model_id"))
+    known = known_model_ids(spark)
+    edges = canonicalize(extract_edges(models), canonical_map(spark))
+    return validate(edges, known), known
+
+
+def run_incremental(spark, run_id):
+    """Recompute lineage for changed children and merge, within the in-scope children only."""
+    start = state_store.get_silver_watermark(SILVER_NAME)
+    if start is None:
+        raise RuntimeError("No watermark for silver.model_lineage_edges. Run: make silver-lineage-rebuild first.")
+    end = cdf.latest_version(spark, BRONZE_TABLE)
+    if end == start:
+        return {"status": "no_changes", "bronze_version": end}
+
+    changes = cdf.read_cdf(spark, BRONZE_TABLE, start, end)
+    known = known_model_ids(spark)
+    scope = delta_utils.materialize(spark, changed_children(spark, changes, known))
+    if scope.count() == 0:
+        state_store.set_silver_watermark(SILVER_NAME, end, run_id)
+        return {"status": "no_changes", "bronze_version": end}
+
+    checked, _ = _edges_for(spark, scope)
+    checked = delta_utils.materialize(spark, checked)
+    valid, rejects = split_valid_and_rejects(checked)
+    valid = delta_utils.materialize(spark, valid)
+    rejects = delta_utils.materialize(spark, rejects)
+
+    write_merge(spark, valid, scope)
+    write_rejects(rejects, run_id)
+    state_store.set_silver_watermark(SILVER_NAME, end, run_id)
+    return {"status": "merged", "bronze_version": end, "children_in_scope": scope.count()}
+
+
+def rebuild(spark, run_id):
+    """Rebuild all lineage edges from one pinned Bronze version (validation use only)."""
+    end = cdf.latest_version(spark, BRONZE_TABLE)
+    all_children = bronze.read_latest_models_for(spark, None).select(F.col("model_id").alias("child_id"))
+    checked, _ = _edges_for(spark, all_children)
+    valid, rejects = split_valid_and_rejects(checked)
+    valid.write.format("delta").mode("overwrite") \
+        .option("overwriteSchema", "true") \
+        .option("delta.enableChangeDataFeed", "true") \
+        .save(SILVER_EDGES)
+    write_rejects(rejects, run_id)
+    state_store.set_silver_watermark(SILVER_NAME, end, run_id)
+    return {"status": "rebuilt", "bronze_version": end}
 
 
 def verify(spark):
-    """Print counts, duplicate and self-reference checks, and breakdowns for the Silver edges table.
-
-    Args:
-        spark: Active SparkSession.
-    """
+    """Print counts and breakdowns for the edges table."""
     edges = spark.read.format("delta").load(SILVER_EDGES)
-    edges = canonicalize(edges, canonical_map(spark))
-    known = known_model_ids(spark)
-
     total = edges.count()
     distinct_keys = edges.select("child_id", "parent_id", "relation_type").distinct().count()
     self_refs = edges.filter(F.col("child_id") == F.col("parent_id")).count()
-
-    orphan_children = edges.join(
-        known, F.lower(F.col("child_id")) == F.col("known_id"), "left_anti"
-    ).count()
-
     print(f"edge rows:                       {total}")
-    print(f"distinct (child, parent, rel):   {distinct_keys}")
     print(f"duplicate edge rows:             {total - distinct_keys}")
     print(f"self-reference rows:             {self_refs}")
-    print(f"child ids not in silver.models:  {orphan_children}")
-
     print("\nBy relation_type:")
     for r in edges.groupBy("relation_type").count().orderBy("relation_type").collect():
         print(f"  {r['relation_type']}: {r['count']}")
 
-    print("\nTop parents:")
-    for r in (
-        edges.groupBy("parent_id", "relation_type").count()
-        .orderBy(F.desc("count")).limit(10).collect()
-    ):
-        print(f"  {r['parent_id']} ({r['relation_type']}): {r['count']}")
-
 
 def main():
-    """Run the full edge build: read models, extract, canonicalize, validate, write, record rejects, verify.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rebuild", action="store_true", help="Full rebuild. Validation use only.")
+    args = parser.parse_args()
 
-    The run_id is a timestamp for this invocation. It is written to rejected_records.
-    """
-    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-
-    spark = build_spark()
-    print("Spark version:", spark.version)
-
-    models = read_latest_models(spark)
-    known = known_model_ids(spark)
-    edges = extract_edges(models)
-    edges = canonicalize(edges, canonical_map(spark))
-    checked = validate(edges, known)
-    valid, rejects = split_valid_and_rejects(checked)
-
-    write_merge(spark, valid)
-    rejected_count = write_rejects(rejects, run_id)
-    print(f"Rejected edges written to state DB: {rejected_count}")
-
-    verify(spark)
-    spark.stop()
+    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + uuid4().hex[:8]
+    state_store.connect()
+    spark = build_spark("silver-lineage")
+    try:
+        result = rebuild(spark, run_id) if args.rebuild else run_incremental(spark, run_id)
+        print(result)
+        if result["status"] != "no_changes":
+            verify(spark)
+    finally:
+        spark.stop()
 
 
 if __name__ == "__main__":

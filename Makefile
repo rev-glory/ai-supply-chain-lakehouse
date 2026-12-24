@@ -16,11 +16,12 @@ SAMPLE_LINEAGE_BUDGET ?= 300
 .PHONY: help up down topics bootstrap bootstrap-storage bootstrap-state run run-counts \
         ingest-sample ingest test-unit test-spark lint check \
         consume consume-replay reconcile \
-        silver silver-models silver-models-events silver-models-full \
-        silver-licenses silver-lineage \
+        silver silver-models silver-models-rebuild \
+        silver-licenses silver-licenses-rebuild \
+        silver-lineage silver-lineage-rebuild \
         silver-check silver-check-models silver-check-licenses silver-check-lineage \
         gold gold-check gold-gate gold-gate-demo \
-        pipeline clean clean-silver clean-gold
+        pipeline cdf-smoke clean clean-silver clean-gold
 
 # Print the list of available targets.
 help:
@@ -38,9 +39,12 @@ help:
 	@echo ""
 	@echo "Silver:"
 	@echo "  silver                Build all Silver tables in dependency order"
-	@echo "  silver-models         Build silver.models from all of Bronze (used by the DAG)"
-	@echo "  silver-models-events  Build silver.models only for rows in the event feed"
+	@echo "  silver-models         Incremental silver.models from Bronze CDF"
 	@echo "  silver-check          Run all Silver checks"
+	@echo "  silver-models-rebuild Full rebuild of silver.models (validation only)"
+	@echo "  silver-licenses-rebuild Full rebuild of silver.model_licenses (validation only)"
+	@echo "  silver-lineage-rebuild Full rebuild of silver.model_lineage_edges (validation only)"
+	@echo "  cdf-smoke             Verify Spark S3A, Delta, and CDF against SeaweedFS"
 	@echo ""
 	@echo "Gold:"
 	@echo "  gold                  Build Gold tables directly (no gate)"
@@ -155,29 +159,30 @@ reconcile:
 
 # ---- Silver layer (Spark + Delta). Order matters: lineage reads silver.models. ----
 
-# Build all Silver tables in dependency order: models first, then licenses, then lineage.
 silver: silver-models silver-licenses silver-lineage
 
-# Used by the DAG. Always rebuilds from all of Bronze, so every Silver table agrees on scope.
+# Incremental Silver models from Bronze CDF.
 silver-models:
-	python -m spark_jobs.silver_models --full
-
-# Incremental: only Bronze rows that appear in the consumed event feed.
-# Run `make consume` or `make consume-replay` first. Do not use until the DAG is wired for events.
-silver-models-events:
 	python -m spark_jobs.silver_models
 
-# Same as silver-models. Kept as an explicit name for a full rebuild.
-silver-models-full:
-	python -m spark_jobs.silver_models --full
+# Full rebuild from Bronze. Validation only.
+silver-models-rebuild:
+	python -m spark_jobs.silver_models --rebuild
 
 # Build silver.model_licenses.
 silver-licenses:
 	python -m spark_jobs.silver_model_licenses
 
+# Full rebuild from Bronze. Validation only.
+silver-licenses-rebuild:
+	python -m spark_jobs.silver_model_licenses --rebuild
+
 # Build silver.model_lineage_edges.
 silver-lineage:
 	python -m spark_jobs.silver_model_lineage_edges
+
+silver-lineage-rebuild:
+	python -m spark_jobs.silver_model_lineage_edges --rebuild
 
 # Checks run after the builds. Each exits non-zero on any FAIL, which stops make.
 silver-check: silver-check-models silver-check-licenses silver-check-lineage
@@ -217,6 +222,10 @@ gold-gate-demo:
 
 # Silver, then the gated Gold build. Use this for a full rebuild from Bronze.
 pipeline: silver gold-gate
+
+# Verify Spark S3A, Delta, and CDF against SeaweedFS. Run once before Silver.
+cdf-smoke:
+	python -m scripts.checks.cdf_smoke
 
 # Remove temporary and cache folders. Does not touch data/bronze, data/silver, or data/gold.
 clean:

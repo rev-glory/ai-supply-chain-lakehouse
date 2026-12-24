@@ -12,21 +12,21 @@ from the Bronze JSON, and confirms gate_type holds only expected values.
 Run from the project root: python -m scripts.checks.spot_check_silver_models
 """
 
-import glob
-import gzip
 import json
-import os
 import random
 
-from delta import configure_spark_with_delta_pip
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
+from config.settings import SILVER_DELTA_ROOT
+from spark_jobs.common.bronze import BRONZE_MODELS_TABLE
+from spark_jobs.common.session import build_spark
+
+
 # Bronze source for model records.
-BRONZE_MODELS = os.path.join("data", "bronze", "hf_models")
+BRONZE_MODELS = BRONZE_MODELS_TABLE
 
 # Silver table under test.
-SILVER_MODELS = os.path.join("data", "silver", "models")
+SILVER_MODELS = f"{SILVER_DELTA_ROOT}/models"
 
 # Number of random models compared in full.
 SAMPLE_SIZE = 3
@@ -39,26 +39,22 @@ SAFETENSORS_EXTS = (".safetensors",)
 PICKLE_EXTS = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
 
 
-def read_bronze_payloads():
-    """Read Bronze model records and keep the newest payload per model.
-
-    Newest is judged by lastModified as text, matching the rule the Silver job uses.
-
-    Returns:
-        A dict from model_id to the parsed payload dict.
-    """
+def read_bronze_payloads(spark):
+    """Return {model_id: payload dict} for the newest Bronze payload per model, same rule as the job."""
+    rows = (
+        spark.read.format("delta").load(BRONZE_MODELS)
+        .select("_payload", "_ingested_at_utc", "_payload_sha256")
+        .collect()
+    )
     latest = {}
-    for path in glob.glob(f"{BRONZE_MODELS}/**/*.jsonl.gz", recursive=True):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                row = json.loads(line)
-                payload = json.loads(row["_payload"])
-                mid = payload.get("id")
-                if mid is None:
-                    continue
-                current = latest.get(mid)
-                if current is None or payload.get("lastModified", "") > current.get("lastModified", ""):
-                    latest[mid] = payload
+    for row in rows:
+        payload = json.loads(row["_payload"])
+        mid = payload.get("id")
+        if mid is None:
+            continue
+        current = latest.get(mid)
+        if current is None or payload.get("lastModified", "") > current.get("lastModified", ""):
+            latest[mid] = payload
     return latest
 
 
@@ -83,25 +79,6 @@ def expected_from_payload(p):
         "has_safetensors": any(n.endswith(SAFETENSORS_EXTS) for n in names),
         "has_pickle_weights": any(n.endswith(PICKLE_EXTS) for n in names),
     }
-
-
-def build_spark():
-    """Create a local SparkSession with Delta Lake enabled. Log level is WARN.
-
-    Returns:
-        An active SparkSession.
-    """
-    builder = (
-        SparkSession.builder
-        .appName("spot-check-silver-models")
-        .master("local[*]")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog",
-                "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-    )
-    spark = configure_spark_with_delta_pip(builder).getOrCreate()
-    spark.sparkContext.setLogLevel("WARN")
-    return spark
 
 
 def check_gate_values(silver):
@@ -165,10 +142,10 @@ def main():
     The random seed is left unset, so each run samples different models.
     """
     random.seed(None)
-    spark = build_spark()
+    spark = build_spark("spot-check-silver-models")
     silver = spark.read.format("delta").load(SILVER_MODELS)
 
-    bronze = read_bronze_payloads()
+    bronze = read_bronze_payloads(spark)
     check_gate_values(silver)
     spot_check(silver, bronze)
 
