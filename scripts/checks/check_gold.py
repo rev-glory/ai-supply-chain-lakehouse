@@ -11,7 +11,6 @@ Prints PASS/FAIL per check and exits non-zero on failure.
 Run from the project root: python -m scripts.checks.check_gold
 """
 
-import os
 import sys
 
 from pyspark.sql import functions as F
@@ -21,11 +20,10 @@ from spark_jobs.gold_tables import (
     RESTRICTED_BUCKETS,
     UNKNOWN_LICENSE,
     gold_path,
+    report_path,
+    silver_path
 )
 from spark_jobs.silver_model_licenses import build_spark
-
-# Folder holding the CSV reports. Follows GOLD_ROOT, so the gate can check staging.
-REPORTS = os.path.join(os.environ.get("GOLD_ROOT", os.path.join("data", "gold")), "reports")
 
 # Risk tiers that dim_license_policy is allowed to contain.
 ALLOWED_RISK_TIERS = {"low", "medium", "high", "review"}
@@ -45,18 +43,6 @@ def record(name, ok, detail=""):
     results.append(ok)
     flag = "PASS" if ok else "FAIL"
     print(f"[{flag}] {name}" + (f"  ({detail})" if detail else ""))
-
-
-def silver_path(name):
-    """Return the path of a Silver table.
-
-    Args:
-        name: Silver table folder name.
-
-    Returns:
-        Path under data/silver. Silver is never redirected by GOLD_ROOT.
-    """
-    return os.path.join("data", "silver", name)
 
 
 def load(spark, path):
@@ -259,10 +245,7 @@ def check_serialization_report(spark, fact):
         spark: Active SparkSession.
         fact: fact_models DataFrame.
     """
-    report = (
-        spark.read.option("header", "true").option("inferSchema", "true")
-        .csv(os.path.join(REPORTS, "serialization_risk"))
-    )
+    report = load(spark, report_path("serialization_risk"))
     flagged = fact.filter(F.col("serialization_risk"))
 
     record("serialization report: row count matches fact",
@@ -287,10 +270,7 @@ def check_conflict_report(spark, bridge):
         spark: Active SparkSession.
         bridge: bridge_model_lineage DataFrame.
     """
-    report = (
-        spark.read.option("header", "true").option("inferSchema", "true")
-        .csv(os.path.join(REPORTS, "license_conflicts"))
-    )
+    report = load(spark, report_path("license_conflicts"))
     expected = bridge.filter(F.col("has_license_conflict")).count()
     record("license_conflicts report: row count matches bridge",
            report.count() == expected, f"report={report.count()}, bridge={expected}")

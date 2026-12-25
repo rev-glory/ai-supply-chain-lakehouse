@@ -104,6 +104,7 @@ topics:
 	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic hf.datasets.changes --partitions 6 --replication-factor 1 --config retention.ms=604800000
 	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic osv.pypi.changes --partitions 3 --replication-factor 1 --config retention.ms=604800000
 	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic pipeline.dlq --partitions 1 --replication-factor 1 --config retention.ms=2592000000
+	docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic gold.changes --partitions 3 --replication-factor 1 --config retention.ms=604800000
 
 # Small, bounded run for development and demos (HF catalog sample, no OSV bootstrap).
 ingest-sample:

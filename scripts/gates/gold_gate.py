@@ -5,21 +5,21 @@
 # Used by: The Makefile targets gold-gate and gold-gate-demo, the Airflow DAG (gold_gate task), and tests/unit/test_gold_gate.py.
 
 """
-Promotion gate for Gold.
+Promotion gate for Gold (S3).
 
-1. Clear data/gold_staging and seed it with the published daily metrics history.
-2. Build Gold into staging (GOLD_ROOT points at staging).
-3. If GOLD_GATE_BREAK=1, delete one row from staging to simulate a failure.
+1. Clear the staging root and seed staging with the published daily metrics history.
+2. Build Gold into staging (GOLD_DELTA_ROOT points at staging, in a child process).
+3. If GOLD_GATE_BREAK=1, delete one row from the staging fact table (demo only).
 4. Run scripts.checks.check_gold against staging.
-5. Promote staging to data/gold only if the build and every check pass.
-6. Record the run in gold_runs in the state DB.
+5. Promote staging to published (part 5b). Blocked runs never touch published Gold.
+6. Record the run in gold_runs.
 
 Run: python -m scripts.gates.gold_gate
 """
 
 import os
+import json
 import re
-import shutil
 import subprocess
 import sys
 import uuid
@@ -27,19 +27,22 @@ from datetime import UTC, datetime
 
 from delta import DeltaTable
 
-from spark_jobs.silver_model_licenses import build_spark
-from ingestion.state_store import record_gold_run
+from ingestion.kafka_producer import make_producer, publish_records
+from ingestion.state_store import record_gold_run, set_gold_watermark
+from spark_jobs.gold_tables import DIM_AUTHOR_NAME, FACT_NAME, LICENSES_NAME
 
-# Published Gold folder. Readers use this path.
-PUBLISHED = os.path.join("data", "gold")
+from config.settings import GOLD_DELTA_ROOT, SILVER_DELTA_ROOT
+from spark_jobs.common import cdf
+from spark_jobs.common.session import build_spark
 
-# Folder the build writes into before the checks pass.
-STAGING = os.path.join("data", "gold_staging")
+# Published Gold root. Readers use this location.
+PUBLISHED = GOLD_DELTA_ROOT
 
-# Folder that holds the previous published Gold during the swap. Removed after a successful swap.
-PREVIOUS = os.path.join("data", "gold_previous")
+# Staging root. The build and checks write here; published is untouched until promotion.
+STAGING = GOLD_DELTA_ROOT.rstrip("/") + "_staging"
 
-# Name of the snapshot table, which is copied into staging so history carries over.
+
+# Daily metrics table, merged on each run, so staging is seeded with published history.
 DAILY_METRICS = "fact_model_daily_metrics"
 
 # Exit code returned when the gate blocks promotion. The Airflow DAG treats this as a skip.
@@ -47,6 +50,19 @@ BLOCKED_EXIT_CODE = 99
 
 # Matches a check output line that reports a failure.
 FAIL_LINE = re.compile(r"^\[FAIL\]")
+
+GOLD_TABLES = [
+    "dim_license_policy", "dim_author", "fact_models",
+    "bridge_model_lineage", DAILY_METRICS,
+]
+
+# Promotion order: dimensions first, then facts, bridge, metrics, reports last.
+PROMOTE_ORDER = [
+    "dim_license_policy", "dim_author", "fact_models",
+    "bridge_model_lineage", DAILY_METRICS,
+]
+
+REPORT_TABLES = ["reports/serialization_risk", "reports/license_conflicts"]
 
 
 def decide(exit_code):
@@ -72,20 +88,31 @@ def count_failures(output):
     """
     return sum(1 for line in output.splitlines() if FAIL_LINE.match(line))
 
+def pin_silver_versions():
+    """Read the current Silver versions once, for the whole gate run."""
+    spark = build_spark("gold-gate-pin")
+    versions = {
+        "models": cdf.latest_version(spark, f"{SILVER_DELTA_ROOT}/models"),
+        "model_licenses": cdf.latest_version(spark, f"{SILVER_DELTA_ROOT}/model_licenses"),
+        "model_lineage_edges": cdf.latest_version(spark, f"{SILVER_DELTA_ROOT}/model_lineage_edges"),
+    }
+    spark.stop()
+    return versions
 
-def run_step(module, root):
-    """Run a Python module as a subprocess with GOLD_ROOT set to root.
+
+def run_step(module, root, extra_env=None):
+    """Run a Python module as a subprocess with GOLD_DELTA_ROOT set to root.
 
     Its stdout and stderr are echoed to this process's output.
 
     Args:
         module: Dotted module name, for example "spark_jobs.gold_tables".
-        root: Value for GOLD_ROOT in the child process.
+        root: Value for GOLD_DELTA_ROOT in the child process.
 
     Returns:
         The completed subprocess result (returncode, stdout, stderr).
     """
-    env = {**os.environ, "GOLD_ROOT": root}
+    env = {**os.environ, "GOLD_DELTA_ROOT": root, **(extra_env or {})}
     proc = subprocess.run(
         [sys.executable, "-m", module], env=env, capture_output=True, text=True, check=False,
     )
@@ -93,60 +120,123 @@ def run_step(module, root):
     sys.stderr.write(proc.stderr)
     return proc
 
+def clear_staging():
+    """Delete the staging Delta tables so the build starts from an empty root.
 
-def seed_daily_metrics():
-    """Copy the published daily metrics table into staging, if one exists.
-
-    The metrics table is merged on each run, so starting from the published history keeps
-    earlier snapshots. Without this, staging would hold only today's snapshot.
+    Uses the Spark Hadoop filesystem so it works on S3A. Published is never a target.
     """
-    src = os.path.join(PUBLISHED, DAILY_METRICS)
-    dst = os.path.join(STAGING, DAILY_METRICS)
-    if os.path.exists(src):
-        shutil.copytree(src, dst)
+    if STAGING == PUBLISHED:
+        raise RuntimeError("staging and published roots are the same; refusing to clear")
+    spark = build_spark("gold-gate-clear")
+    jvm = spark.sparkContext._jvm
+    hconf = spark.sparkContext._jsc.hadoopConfiguration()
+    path = jvm.org.apache.hadoop.fs.Path(STAGING)
+    fs = path.getFileSystem(hconf)
+    if fs.exists(path):
+        fs.delete(path, True)
+    spark.stop()
+
+def seed_staging_from_published():
+    """Copy every published Gold table into staging, so incremental builds start from current state."""
+    spark = build_spark("gold-gate-seed")
+    for name in GOLD_TABLES:
+        src = f"{PUBLISHED.rstrip('/')}/{name}"
+        dst = f"{STAGING.rstrip('/')}/{name}"
+        if DeltaTable.isDeltaTable(spark, src):
+            (spark.read.format("delta").load(src)
+             .write.format("delta").mode("overwrite")
+             .option("overwriteSchema", "true")
+             .option("delta.enableChangeDataFeed", "true")
+             .save(dst))
+    spark.stop()
 
 
 def break_staging_row():
     """Demo only: delete one fact row from the staging copy so the checks must fail.
 
-    Only the staging folder is changed. The published folder is never touched.
+    Only the staging root is changed. Published is never touched.
     """
-    spark = build_spark()
-    path = os.path.join(STAGING, "fact_models")
+    spark = build_spark("gold-gate-break")
+    path = f"{STAGING.rstrip('/')}/fact_models"
     victim = spark.read.format("delta").load(path).select("model_id").limit(1).collect()[0]["model_id"]
-    DeltaTable.forPath(spark, path).delete(f"model_id = '{victim.replace(chr(39), chr(39) * 2)}'")
+    escaped = victim.replace("'", "''")
+    DeltaTable.forPath(spark, path).delete(f"model_id = '{escaped}'")
     spark.stop()
     print(f"[DEMO] removed fact_models row for {victim} in staging")
 
 
-def promote(staging=STAGING, published=PUBLISHED, previous=PREVIOUS):
-    """Replace the published Gold folder with staging.
-
-    The old published folder is first renamed to previous. If the rename of staging into
-    place fails, the old folder is put back. The previous folder is removed on success.
+def copy_table(spark, name):
+    """Overwrite one published table with its staging version, keeping CDF enabled.
 
     Args:
-        staging: Folder holding the new Gold build.
-        published: Folder readers use.
-        previous: Temporary folder for the old published copy.
+        spark: Active SparkSession.
+        name: Table path relative to the Gold root, for example "fact_models".
+    """
+    src = f"{STAGING.rstrip('/')}/{name}"
+    dst = f"{PUBLISHED.rstrip('/')}/{name}"
+    (spark.read.format("delta").load(src)
+     .write.format("delta").mode("overwrite")
+     .option("overwriteSchema", "true")
+     .option("delta.enableChangeDataFeed", "true")
+     .save(dst))
+
+def promote_tables():
+    """Copy every staged table to published, in PROMOTE_ORDER, then the reports.
+
+    Returns:
+        The list of table names copied, in order. If a copy fails, the exception
+        propagates and the list so far is lost, so the caller records the failure
+        with the table name in the detail.
 
     Raises:
-        OSError: If the staging rename fails. The published folder is restored first.
+        Exception: The first copy that fails. The message names the table.
     """
-    if os.path.exists(previous):
-        shutil.rmtree(previous)
-    had_published = os.path.exists(published)
-    if had_published:
-        os.rename(published, previous)
+    spark = build_spark("gold-gate-promote")
+    copied = []
     try:
-        os.rename(staging, published)
-    except OSError:
-        if had_published:
-            os.rename(previous, published)
-        raise
-    if os.path.exists(previous):
-        shutil.rmtree(previous)
+        for name in PROMOTE_ORDER + REPORT_TABLES:
+            try:
+                copy_table(spark, name)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"promotion failed at {name} after copying {copied}: {exc}"
+                ) from exc
+            copied.append(name)
+    finally:
+        spark.stop()
+    return copied
 
+
+def advance_watermarks(run_id, silver_versions):
+    """Advance Gold watermarks to the Silver versions the staged build read.
+
+    Called only after every table copy succeeded.
+    """
+    set_gold_watermark(DIM_AUTHOR_NAME, silver_versions["models"], run_id)
+    set_gold_watermark(FACT_NAME, silver_versions["models"], run_id)
+    set_gold_watermark(LICENSES_NAME, silver_versions["model_licenses"], run_id)
+
+
+def publish_gold_notice(run_id, silver_versions, tables):
+    """Publish one gold.changes notice per promoted table (v4 section 5.6).
+
+    Args:
+        run_id: Gate run identifier.
+        silver_versions: Pinned Silver versions used by the build.
+        tables: Names of the promoted tables.
+    """
+    producer = make_producer()
+    events = [
+        {
+            "layer": "gold",
+            "table": f"gold.{name}",
+            "input_versions": silver_versions,
+            "run_id": run_id,
+            "committed_at_utc": datetime.now(UTC).isoformat(),
+        }
+        for name in tables
+    ]
+    publish_records(producer, "gold.changes", events, key_field="table")
 
 def record_run(run_id, started, finished, status, stage, failed_checks, detail):
     """Write one row to gold_runs in Postgres.
@@ -191,18 +281,16 @@ def finish(run_id, started, status, stage, failed_checks, detail):
 
 
 def main():
-    """Run the gate: clear and seed staging, build, optionally break a row, check, promote.
-
-    Exits through finish(), so this function never returns normally.
-    """
+    """Build into staging, check, and promote only if every step passes."""
     run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     started = datetime.now(UTC).isoformat()
 
-    if os.path.exists(STAGING):
-        shutil.rmtree(STAGING)
-    seed_daily_metrics()
+    clear_staging()
+    seed_staging_from_published()
 
-    build = run_step("spark_jobs.gold_tables", STAGING)
+    versions = pin_silver_versions()
+    build = run_step("spark_jobs.gold_tables", STAGING,
+                     {"GOLD_PINNED_SILVER": json.dumps(versions)})
     if build.returncode != 0:
         finish(run_id, started, "blocked", "build", 0, "gold build failed")
 
@@ -214,8 +302,14 @@ def main():
     if decide(check.returncode) == "blocked":
         finish(run_id, started, "blocked", "checks", failed, f"{failed} check(s) failed")
 
-    promote()
-    finish(run_id, started, "promoted", "promotion", 0, "all checks passed")
+    try:
+        copied = promote_tables()
+    except RuntimeError as exc:
+        finish(run_id, started, "blocked", "promotion", 0, str(exc))
+
+    advance_watermarks(run_id, versions)
+    publish_gold_notice(run_id, versions, copied)
+    finish(run_id, started, "promoted", "promotion", 0, f"promoted {len(copied)} tables")
 
 
 if __name__ == "__main__":

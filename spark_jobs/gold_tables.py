@@ -5,45 +5,36 @@
 # Used by: The Makefile target gold (direct build). The gated build in scripts/gates/gold_gate.py runs this module with GOLD_ROOT pointed at staging.
 
 """
-Gold layer (Spark + Delta), built from Silver and config/license_mapping.csv.
+Gold layer (Spark + Delta), built incrementally from Silver Delta Change Data Feed.
 
-Tables (data/gold/<name>):
-- dim_license_policy          one row per license key, plus '__unknown__'
-- dim_author                  one row per author key
-- fact_models                 one row per model, with license, author, format and gate fields
-- bridge_model_lineage        closure over model-to-model lineage (depth cap 25, cycle flag)
-- fact_model_daily_metrics    one snapshot per model per run date (MERGE on date and model)
-
-Reports (data/gold/reports/<name>/, Spark CSV folders with one part file):
-- serialization_risk          pickle-only models, ranked by downloads   (Output 1)
-- license_conflicts           permissive models with a restricted ancestor (Output 2)
-
-Dimensions, facts and the bridge are rebuilt from Silver on every run with
-overwrite. That is deterministic, so reruns are idempotent. The daily metrics
-table is the only MERGE target, because it accumulates one snapshot per day.
+Part 1: dimensions. dim_license_policy is rebuilt from the mapping CSV on every run
+(small, deterministic). dim_author is merged per author_key from Silver CDF, with
+SCD Type 2 history (see merge_dim_author).
 
 Run from the project root: python -m spark_jobs.gold_tables
 """
 
 import os
+import json
 from datetime import UTC, datetime
 
 from delta import DeltaTable
 from pyspark.sql import functions as F
 
-from spark_jobs.silver_model_licenses import build_spark
+from spark_jobs.common import delta_utils
+from config.settings import GOLD_DELTA_ROOT, SILVER_DELTA_ROOT
+from spark_jobs.common import cdf
+from spark_jobs.common.session import build_spark
+from ingestion.state_store import get_gold_watermark
 
-# Root of the Silver Delta tables.
-SILVER_ROOT = os.path.join("data", "silver")
+# Root of the Silver Delta tables (S3).
+SILVER_ROOT = SILVER_DELTA_ROOT
 
-# Root of the Gold tables. The gate sets GOLD_ROOT to a staging folder.
-GOLD_ROOT = os.environ.get("GOLD_ROOT", os.path.join("data", "gold"))
+# Root of the Gold Delta tables. The gate points GOLD_DELTA_ROOT at staging.
+GOLD_ROOT = os.environ.get("GOLD_DELTA_ROOT", GOLD_DELTA_ROOT)
 
-# Folder for the CSV reports.
-REPORT_ROOT = os.path.join(GOLD_ROOT, "reports")
-
-# License mapping file. See the notes below: the file on disk is licence_mapping.csv.
-LICENSE_MAPPING = os.path.join("config", "license_mapping.csv")
+# License mapping file, relative to the project root.
+LICENSE_MAPPING = "config/license_mapping.csv"
 
 # Maximum lineage depth the bridge walks.
 MAX_DEPTH = 25
@@ -57,29 +48,25 @@ RESTRICTED_BUCKETS = ["copyleft", "non_commercial", "custom_restricted"]
 # Policy buckets that allow commercial use.
 COMMERCIAL_BUCKETS = ["permissive", "copyleft"]
 
+# Watermark names in gold_watermarks.
+DIM_AUTHOR_NAME = "gold.dim_author"
+DIM_LICENSE_NAME = "gold.dim_license_policy"
+
+FACT_NAME = "gold.fact_models"
+LICENSES_NAME = "gold.fact_models.licenses"
+BRIDGE_KEY = ["model_id", "ancestor_id", "hop_depth"]
+
+REPORT_NAMES = {"serialization_risk", "license_conflicts"}
+
 
 def silver_path(name):
-    """Return the path of a Silver table.
-
-    Args:
-        name: Silver table folder name, for example "models".
-
-    Returns:
-        Path under SILVER_ROOT.
-    """
-    return os.path.join(SILVER_ROOT, name)
+    """Return the URI of a Silver table under SILVER_ROOT."""
+    return f"{SILVER_ROOT.rstrip('/')}/{name}"
 
 
 def gold_path(name):
-    """Return the path of a Gold table.
-
-    Args:
-        name: Gold table folder name, for example "fact_models".
-
-    Returns:
-        Path under GOLD_ROOT.
-    """
-    return os.path.join(GOLD_ROOT, name)
+    """Return the URI of a Gold table under GOLD_ROOT."""
+    return f"{GOLD_ROOT.rstrip('/')}/{name}"
 
 
 def read_silver(spark, name):
@@ -94,6 +81,17 @@ def read_silver(spark, name):
     """
     return spark.read.format("delta").load(silver_path(name))
 
+def read_silver_at(spark, name, version):
+    """Read a Silver Delta table at a pinned version, so one run sees one consistent input."""
+    return (
+        spark.read.format("delta")
+        .option("versionAsOf", version)
+        .load(silver_path(name))
+    )
+
+def read_dim_author(spark):
+    """Read the current (open) rows of dim_author, for the summary printout."""
+    return spark.read.format("delta").load(gold_path("dim_author")).filter("is_current = true")
 
 def overwrite(df, name):
     """Write a DataFrame to a Gold Delta table, replacing its contents and schema.
@@ -129,6 +127,24 @@ def read_license_mapping(spark):
         .dropDuplicates(["license_key"])
     )
 
+def changed_model_ids(spark, table, watermark, end_version):
+    """Return the model_ids changed in one Silver table between two versions, or None if no CDF is needed.
+
+    Args:
+        spark: Active SparkSession.
+        table: Silver table folder name, for example "models".
+        watermark: Last processed Silver version for this consumer, or None for a first run.
+        end_version: Pinned Silver version for this run.
+
+    Returns:
+        A DataFrame with one column model_id, or None when every row must be treated as changed.
+    """
+    if watermark is None:
+        return None
+    changes = cdf.read_cdf(spark, silver_path(table), watermark, end_version)
+    if changes is None:
+        return spark.createDataFrame([], "model_id string")
+    return changes.select("model_id").distinct()
 
 # ---------- dimensions ----------
 
@@ -181,8 +197,114 @@ def build_dim_author(models):
         .select("author_key", "author", "model_count")
     )
 
+AUTHOR_TRACKED_COLS = ["author"]
+DIM_AUTHOR_SCHEMA_COLS = ["author_key", "author", "model_count", "valid_from", "valid_to", "is_current", "author_hash"]
+
+def author_snapshot(models):
+    """Return the current author state from silver.models: one row per author_key.
+
+    Args:
+        models: Silver models DataFrame (full or changed-subset).
+
+    Returns:
+        author_key, author, model_count, and author_hash over the tracked attributes.
+    """
+    base = build_dim_author(models)
+    return base.withColumn(
+        "author_hash", F.sha2(F.concat_ws("|", *AUTHOR_TRACKED_COLS), 256)
+    )
+
+
+def merge_dim_author(spark, models_changed, models_all, run_ts):
+    """Apply SCD Type 2 to dim_author for the authors touched by changed models.
+
+    For each author_key whose tracked attributes changed, the open row is closed
+    (valid_to = run_ts, is_current = false) and a new open row is inserted.
+    Unchanged authors are not touched. Rerunning with the same inputs is a no-op.
+
+    Args:
+        spark: Active SparkSession.
+        models_changed: Silver models rows that changed since the watermark.
+        models_all: Full Silver models table, used to compute the current author state.
+        run_ts: Timestamp for valid_from and valid_to of this run.
+    """
+    path = gold_path("dim_author")
+    current = author_snapshot(models_all)
+    touched_keys = author_snapshot(models_changed).select("author_key").distinct()
+    incoming = current.join(touched_keys, "author_key", "left_semi") \
+        .withColumn("valid_from", F.lit(run_ts).cast("timestamp")) \
+        .withColumn("valid_to", F.lit(None).cast("timestamp")) \
+        .withColumn("is_current", F.lit(True))
+
+    if not DeltaTable.isDeltaTable(spark, path):
+        (incoming.select(*DIM_AUTHOR_SCHEMA_COLS).write.format("delta")
+         .option("delta.enableChangeDataFeed", "true")
+         .mode("overwrite").save(path))
+        return
+
+    target = DeltaTable.forPath(spark, path)
+    open_rows = spark.read.format("delta").load(path).filter("is_current = true")
+    changed = (
+        incoming.alias("n")
+        .join(open_rows.alias("o"), F.col("n.author_key") == F.col("o.author_key"))
+        .filter(F.col("n.author_hash") != F.col("o.author_hash"))
+        .select(F.col("n.author_key").alias("author_key"))
+    )
+    close_keys = changed.select("author_key").distinct()
+    # New open rows for changed authors and for authors not yet in the dimension.
+    to_insert = incoming.join(
+        open_rows.select("author_key", "author_hash"), ["author_key", "author_hash"], "left_anti"
+    )
+
+    (
+        target.alias("t")
+        .merge(close_keys.alias("c"), "t.author_key = c.author_key AND t.is_current = true")
+        .whenMatchedUpdate(set={"valid_to": F.lit(run_ts).cast("timestamp"), "is_current": F.lit(False)})
+        .execute()
+    )
+    (
+        DeltaTable.forPath(spark, path).alias("t")
+        .merge(to_insert.select(*DIM_AUTHOR_SCHEMA_COLS).alias("s"),
+               "t.author_key = s.author_key AND t.valid_from = s.valid_from")
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
 
 # ---------- fact ----------
+
+def merge_fact_models(spark, fact_rows, model_ids):
+    """MERGE fact rows on model_id. Rows for models not in the change set are untouched.
+
+    On the first run (model_ids None) the table is created from all rows. Later runs
+    delete only fact rows whose model is in the change set but missing from fact_rows,
+    which happens when a model is removed from Silver.
+
+    Args:
+        spark: Active SparkSession.
+        fact_rows: Output of build_fact_subset().
+        model_ids: DataFrame of changed model_ids, or None for a full load.
+    """
+    path = gold_path("fact_models")
+    if model_ids is None or not DeltaTable.isDeltaTable(spark, path):
+        (fact_rows.write.format("delta")
+         .option("delta.enableChangeDataFeed", "true")
+         .option("overwriteSchema", "true")
+         .mode("overwrite").save(path))
+        return
+    delta_utils.merge_scoped(
+        spark, path, fact_rows,
+        key_cols=["model_id"],
+        scope_df=model_ids, scope_col="model_id",
+    )
+
+def build_fact_subset(models, licenses, dim_license, model_ids):
+    """Build fact rows only for the given model_ids. model_ids None means all models."""
+    if model_ids is not None:
+        models = models.join(model_ids, "model_id", "left_semi")
+        licenses = licenses.join(model_ids, "model_id", "left_semi")
+    return build_fact_models(models, licenses, dim_license)
+
 
 def build_fact_models(models, licenses, dim_license):
     """Build the models fact: one row per model with its license, author, and format fields.
@@ -244,6 +366,35 @@ def build_fact_models(models, licenses, dim_license):
 
 
 # ---------- lineage bridge ----------
+
+def merge_bridge(spark, bridge_rows):
+    """Write the full lineage closure as a keyed MERGE on the bridge grain.
+
+    Rows present in the new closure are updated or inserted. Rows in the table that
+    are absent from the new closure are deleted, so removed lineage disappears.
+    This is a full recompute of the closure, merged rather than overwritten, so
+    Delta history records exactly which closure rows changed.
+
+    Args:
+        spark: Active SparkSession.
+        bridge_rows: Output of build_bridge(), already materialized.
+    """
+    path = gold_path("bridge_model_lineage")
+    if not DeltaTable.isDeltaTable(spark, path):
+        (bridge_rows.write.format("delta")
+         .option("delta.enableChangeDataFeed", "true")
+         .mode("overwrite").save(path))
+        return
+
+    join = " AND ".join(f"t.{k} = s.{k}" for k in BRIDGE_KEY)
+    (
+        DeltaTable.forPath(spark, path).alias("t")
+        .merge(bridge_rows.alias("s"), join)
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .whenNotMatchedBySourceDelete()
+        .execute()
+    )
 
 def build_bridge(edges, licenses):
     """Build the lineage closure: every model-to-ancestor pair with its hop depth.
@@ -388,18 +539,32 @@ def merge_daily_metrics(spark, models, run_date):
 
 # ---------- reports ----------
 
+def report_path(name):
+    """Return the URI of a report table under GOLD_ROOT/reports."""
+    return f"{GOLD_ROOT.rstrip('/')}/reports/{name}"
+
+
+
 def write_report(df, name):
-    """Write a DataFrame as a single-part CSV folder under REPORT_ROOT.
+    """Overwrite a report as a Delta table under GOLD_ROOT/reports.
+
+    Reports are derived from the current fact and bridge, so they are fully
+    rewritten each run rather than merged.
 
     Args:
-        df: DataFrame to write.
-        name: Report folder name.
+        df: Report DataFrame.
+        name: Report table name, one of REPORT_NAMES.
 
     Returns:
-        The path of the report folder.
+        The URI of the report table.
     """
-    path = os.path.join(REPORT_ROOT, name)
-    df.coalesce(1).write.mode("overwrite").option("header", "true").csv(path)
+    if name not in REPORT_NAMES:
+        raise ValueError(f"unknown report: {name}")
+    path = report_path(name)
+    (df.write.format("delta")
+     .option("overwriteSchema", "true")
+     .mode("overwrite")
+     .save(path))
     return path
 
 
@@ -475,40 +640,59 @@ def print_summary(spark, dim_license, dim_author, fact, bridge):
 
 
 def main():
-    """Build all Gold tables and reports from Silver, then print the summary.
-
-    Order: dimensions and fact, then the bridge, then the four overwrites, then the daily
-    metrics merge, then the two reports. Stops the Spark session at the end.
-    """
-    spark = build_spark()
+    """Build Gold. Part 2: dimensions and facts are incremental; the bridge and reports rebuild."""
+    spark = build_spark("gold-build")
     print("Spark version:", spark.version)
 
-    models = read_silver(spark, "models")
-    licenses = read_silver(spark, "model_licenses")
-    edges = read_silver(spark, "model_lineage_edges")
+    pinned = os.environ.get("GOLD_PINNED_SILVER")
+    if pinned:
+        v = json.loads(pinned)
+        v_models, v_licenses, v_edges = v["models"], v["model_licenses"], v["model_lineage_edges"]
+    else:
+        v_models = cdf.latest_version(spark, silver_path("models"))
+        v_licenses = cdf.latest_version(spark, silver_path("model_licenses"))
+        v_edges = cdf.latest_version(spark, silver_path("model_lineage_edges"))
+    
+    models = read_silver_at(spark, "models", v_models)
+    licenses = read_silver_at(spark, "model_licenses", v_licenses)
+    edges = read_silver_at(spark, "model_lineage_edges", v_edges)
 
+    run_ts = datetime.now(UTC)
+
+    # Dimension authors: changes to silver.models.
+    author_last = get_gold_watermark(DIM_AUTHOR_NAME)
+    author_changed = changed_model_ids(spark, "models", author_last, v_models)
+    models_changed = models if author_changed is None else models.join(author_changed, "model_id", "left_semi")
     dim_license = build_dim_license_policy(spark)
-    dim_author = build_dim_author(models)
-    fact = build_fact_models(models, licenses, dim_license)
-    bridge = build_bridge(edges, licenses)
+    merge_dim_author(spark, models_changed, models, run_ts)
 
+    # Fact: models changed, or licenses changed.
+    fact_last = get_gold_watermark(FACT_NAME)
+    lic_last = get_gold_watermark(LICENSES_NAME)
+    m_ids = changed_model_ids(spark, "models", fact_last, v_models)
+    l_ids = changed_model_ids(spark, "model_licenses", lic_last, v_licenses)
+    if m_ids is None or l_ids is None:
+        fact_scope = None
+    else:
+        fact_scope = m_ids.union(l_ids).distinct()
+
+    fact_rows = build_fact_subset(models, licenses, dim_license, fact_scope)
+    merge_fact_models(spark, fact_rows, fact_scope)
+
+    # Bridge and reports: full rebuild for now (Part 3 and Part 4).
+    bridge = delta_utils.materialize(spark, build_bridge(edges, licenses))
     overwrite(dim_license, "dim_license_policy")
-    overwrite(dim_author, "dim_author")
-    overwrite(fact, "fact_models")
-    overwrite(bridge, "bridge_model_lineage")
+    merge_bridge(spark, bridge)
+    merge_daily_metrics(spark, models, run_ts.date())
 
-    run_date = datetime.now(UTC).date()
-    merge_daily_metrics(spark, models, run_date)
-
-    serial_path = write_report(build_serialization_report(fact), "serialization_risk")
+    fact_all = spark.read.format("delta").load(gold_path("fact_models"))
+    serial_path = write_report(build_serialization_report(fact_all), "serialization_risk")
     conflict_path = write_report(build_license_conflict_report(bridge), "license_conflicts")
-    print(f"\nReport written: {serial_path}")
+    print(f"Report written: {serial_path}")
     print(f"Report written: {conflict_path}")
-
-    print_summary(spark, dim_license, dim_author, fact, bridge)
+    print_summary(spark, dim_license, read_dim_author(spark), fact_all, bridge)
 
     spark.stop()
-
 
 if __name__ == "__main__":
     main()

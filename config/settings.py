@@ -78,3 +78,6 @@ SILVER_DELTA_ROOT = os.environ.get("SILVER_DELTA_ROOT", "s3a://lakehouse/silver"
 
 # Bronze Delta root as Spark sees it. Spark uses s3a://, delta-rs uses s3://.
 BRONZE_SPARK_ROOT = os.environ.get("BRONZE_SPARK_ROOT", "s3a://lakehouse/bronze")
+
+# Gold Delta root on the object store (v4 section 3). The gate points this at staging.
+GOLD_DELTA_ROOT = os.environ.get("GOLD_DELTA_ROOT", "s3a://lakehouse/gold")
